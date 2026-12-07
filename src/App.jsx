@@ -44,6 +44,9 @@ const T = {
   navMuted: "#8FA79E",
   navAccent: "#5EEAD4",
 };
+// email de contato/suporte (público): definido em VITE_EMAIL_CONTATO (.env.production / Vercel)
+const EMAIL_CONTATO = String(import.meta.env.VITE_EMAIL_CONTATO || "").trim();
+
 const CARD = { background: T.paper, border: `1px solid ${T.line}`, boxShadow: T.shadow };
 const OVERLAY = { background: "rgba(12,29,24,0.45)", backdropFilter: "blur(3px)", WebkitBackdropFilter: "blur(3px)" };
 const FONT_DISPLAY = "'Plus Jakarta Sans', 'Inter', sans-serif";
@@ -3924,7 +3927,7 @@ O AGIOPAY é uma ferramenta de gestão financeira e de clientes: controle de rec
 Você é o único responsável pelas relações financeiras, contratos e cobranças que registra dentro do aplicativo, incluindo a legalidade das taxas de juros praticadas nas suas próprias operações com terceiros. O AGIOPAY apenas organiza informações que você mesmo insere.
 
 3. Dados e privacidade
-Seus dados ficam armazenados de forma isolada por conta (cada usuário só acessa os próprios registros). Não compartilhamos esses dados com terceiros. Você pode baixar tudo num backup a qualquer momento e pode excluir sua conta e seus dados quando quiser, em Minha conta. A exclusão apaga tudo de forma definitiva, sem como recuperar. Se você tiver uma assinatura paga, ela é cancelada na hora, sem reembolso (para reembolso, cancele a assinatura antes, dentro do prazo abaixo).
+Seus dados ficam armazenados de forma isolada por conta (cada usuário só acessa os próprios registros). Não compartilhamos esses dados com terceiros. Veja também a Política de Privacidade. Você pode baixar tudo num backup a qualquer momento e pode excluir sua conta e seus dados quando quiser, em Minha conta. A exclusão apaga tudo de forma definitiva, sem como recuperar. Se você tiver uma assinatura paga, ela é cancelada na hora, sem reembolso (para reembolso, cancele a assinatura antes, dentro do prazo abaixo).
 
 4. Planos, pagamento, cancelamento e reembolso
 O plano Grátis permite até 10 clientes cadastrados. Os planos pagos (Básico, Profissional e Ilimitado) são mensais, sem fidelidade, e o valor aparece antes de você assinar. O pagamento é processado pelo Asaas, por PIX, cartão ou boleto; o AGIOPAY não guarda dados do seu cartão. O cartão renova sozinho; PIX e boleto precisam ser pagos todo mês.
@@ -3936,23 +3939,59 @@ Se você ficar com mais clientes do que o seu plano permite (por exemplo, depois
 A ferramenta é fornecida "como está". Cálculos de juros e vencimentos são auxiliares — confira sempre os valores antes de tomar decisões financeiras importantes.
 
 6. Alterações
-Estes termos podem ser atualizados conforme o produto evolui.
+Estes termos podem ser atualizados conforme o produto evolui.${EMAIL_CONTATO ? `
+
+7. Contato
+Dúvidas, pedidos de reembolso que não deram certo e pedidos sobre seus dados: ${EMAIL_CONTATO}.` : ""}
 
 Este é um resumo funcional, não um parecer jurídico. Se você usa o AGIOPAY para fins comerciais, vale consultar um advogado sobre a legislação aplicável às suas operações.`;
 
-function TermsModal({ onClose }) {
+const POLITICA_TEXTO = `AGIOPAY — Política de Privacidade (resumo)
+
+1. Quem é responsável pelo quê
+Você, que usa o AGIOPAY, é quem decide quais dados de terceiros (seus clientes) registra: nome, telefone, CPF, endereço, empréstimos e pagamentos. O AGIOPAY só guarda e organiza esses dados para você, para o app funcionar. Registrar dados de outras pessoas exige base legal e transparência com elas: isso é responsabilidade sua.
+
+2. Quais dados guardamos
+- Da sua conta: nome, email e senha (a senha é guardada protegida, nunca em texto aberto).
+- Do seu uso: clientes, empréstimos, parcelas e pagamentos que você cadastra.
+- Da assinatura: o plano, a situação e os códigos do seu cadastro no Asaas. O CPF ou CNPJ que você informa para pagar vai direto ao Asaas e o AGIOPAY não o guarda. Dados de cartão ficam só no Asaas.
+
+3. Para que usamos
+Só para o app funcionar: mostrar e calcular os seus dados, cobrar a assinatura e enviar os emails de acesso e de recuperação de senha. Não vendemos seus dados nem usamos para publicidade.
+
+4. Serviços que participam
+Para funcionar, os dados passam por serviços de terceiros: Supabase (banco de dados e login), Vercel (hospedagem), Asaas (pagamentos) e o serviço que envia os emails de acesso. Alguns deles podem armazenar dados fora do Brasil.
+
+5. Segurança
+Cada conta só acessa os próprios dados (a separação é feita no banco de dados), a conexão é protegida e o acesso é por email e senha. Nenhum sistema é 100% seguro: use uma senha forte e só sua.
+
+6. Seus direitos
+Em Minha conta você pode baixar tudo (backup, planilha e PDF), corrigir seus dados e excluir sua conta e todos os seus dados de forma definitiva.${EMAIL_CONTATO ? ` Para outros pedidos sobre seus dados, escreva para ${EMAIL_CONTATO}.` : ""}
+
+7. Por quanto tempo guardamos
+Enquanto sua conta existir. Ao excluí-la, os dados são apagados. Cópias de segurança do provedor, se houver, são sobrescritas com o tempo.
+
+8. Cookies e rastreamento
+O app usa o armazenamento do navegador apenas para manter você conectado e lembrar preferências. Não usamos rastreadores de publicidade.
+
+9. Alterações
+Esta política pode ser atualizada conforme o produto evolui.
+
+Este é um resumo funcional, não um parecer jurídico. Se você usa o AGIOPAY para fins comerciais, vale consultar um advogado sobre a LGPD e as suas operações.`;
+
+function TermsModal({ onClose, titulo = "Termos de Uso", texto = TERMOS_TEXTO }) {
   return (
     <div className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center px-4">
       <div onClick={onClose} className="absolute inset-0" style={OVERLAY} />
       <div style={CARD} className="relative w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl p-6 max-h-[85dvh] overflow-y-auto">
         <div className="flex items-center justify-between mb-4">
           <h2 style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-lg font-semibold flex items-center gap-2">
-            <FileText size={18} /> Termos de Uso
+            <FileText size={18} /> {titulo}
           </h2>
           <button onClick={onClose} aria-label="Fechar" className="p-2 -m-2"><X size={20} style={{ color: T.muted }} /></button>
         </div>
         <pre style={{ color: T.textPaper, fontFamily: "'Inter', system-ui, sans-serif", whiteSpace: "pre-wrap" }} className="text-sm leading-relaxed">
-          {TERMOS_TEXTO}
+          {texto}
         </pre>
         <button onClick={onClose} style={{ background: T.gold, color: T.onColor }} className="w-full rounded-full py-3 text-sm font-medium mt-5">
           Fechar
@@ -4130,6 +4169,7 @@ function Publico() {
   const [aba, setAba] = useState(inicial);
   const [modoEntrar, setModoEntrar] = useState("login");
   const [planos, setPlanos] = useState(PLANOS_PADRAO);
+  const [legal, setLegal] = useState(null); // null | "termos" | "politica"
   useEffect(() => {
     fetch("/api/planos")
       .then((r) => (r.ok ? r.json() : null))
@@ -4168,6 +4208,16 @@ function Publico() {
       {aba === "entrar" && <AuthScreen key={modoEntrar} embutido permitirEsqueci permitirCadastro modoInicial={modoEntrar} />}
       {aba === "planos" && <PlanosPublico planos={planos} onComecar={() => ir("entrar", "cadastro")} onEntrar={() => ir("entrar")} />}
       {aba === "sobre" && <SobrePublico onComecar={() => ir("entrar", "cadastro")} onPlanos={() => ir("planos")} />}
+      {aba !== "entrar" && (
+        <footer style={{ color: T.muted, borderTop: `1px solid ${T.line}` }} className="mt-auto max-w-5xl w-full mx-auto px-4 sm:px-6 py-5 text-xs flex flex-wrap items-center gap-x-4 gap-y-1">
+          <span>© {new Date().getFullYear()} AGIOPAY</span>
+          <button onClick={() => setLegal("termos")} className="underline py-2">Termos de Uso</button>
+          <button onClick={() => setLegal("politica")} className="underline py-2">Política de Privacidade</button>
+          {EMAIL_CONTATO && <a href={`mailto:${EMAIL_CONTATO}`} className="underline py-2">{EMAIL_CONTATO}</a>}
+        </footer>
+      )}
+      {legal === "termos" && <TermsModal onClose={() => setLegal(null)} />}
+      {legal === "politica" && <TermsModal titulo="Política de Privacidade" texto={POLITICA_TEXTO} onClose={() => setLegal(null)} />}
     </div>
   );
 }
@@ -4180,6 +4230,7 @@ function AuthScreen({ permitirEsqueci = false, permitirCadastro = false, embutid
   const [senha, setSenha] = useState("");
   const [showSenha, setShowSenha] = useState(false);
   const [showTermos, setShowTermos] = useState(false);
+  const [showPolitica, setShowPolitica] = useState(false);
   const [err, setErr] = useState("");
   const [info, setInfo] = useState(() => {
     try {
@@ -4196,7 +4247,7 @@ function AuthScreen({ permitirEsqueci = false, permitirCadastro = false, embutid
     if (mode === "cadastro" && nome.trim().length < 2) faltando.push("nome");
     if (!emailValido) faltando.push("email válido");
     if (senha.length < 6) faltando.push("senha com pelo menos 6 caracteres");
-    if (mode === "cadastro" && !aceitou) faltando.push("aceitar os Termos de Uso");
+    if (mode === "cadastro" && !aceitou) faltando.push("aceitar os Termos de Uso e a Política de Privacidade");
   } else {
     if (!emailValido) faltando.push("email válido");
   }
@@ -4309,7 +4360,8 @@ function AuthScreen({ permitirEsqueci = false, permitirCadastro = false, embutid
             <input type="checkbox" checked={aceitou} onChange={(e) => setAceitou(e.target.checked)} className="w-4 h-4 mt-0.5 shrink-0 accent-[#3E6B4C]" />
             <span>
               Li e aceito os{" "}
-              <button type="button" onClick={() => setShowTermos(true)} className="underline" style={{ color: T.goldSoft }}>Termos de Uso</button>.
+              <button type="button" onClick={() => setShowTermos(true)} className="underline" style={{ color: T.goldSoft }}>Termos de Uso</button>{" "}e a{" "}
+              <button type="button" onClick={() => setShowPolitica(true)} className="underline" style={{ color: T.goldSoft }}>Política de Privacidade</button>.
             </span>
           </label>
         )}
@@ -4341,10 +4393,15 @@ function AuthScreen({ permitirEsqueci = false, permitirCadastro = false, embutid
         <button onClick={() => setShowTermos(true)} className="w-full text-center text-[11px] mt-1 py-2.5 flex items-center justify-center gap-1" style={{ color: T.muted }}>
           <FileText size={11} /> Ver Termos de Uso
         </button>
+        <button onClick={() => setShowPolitica(true)} className="w-full text-center text-[11px] py-1.5 flex items-center justify-center gap-1" style={{ color: T.muted }}>
+          <ShieldCheck size={11} /> Ver Política de Privacidade
+        </button>
+        {EMAIL_CONTATO && <a href={`mailto:${EMAIL_CONTATO}`} className="block w-full text-center text-[11px] py-1.5" style={{ color: T.muted }}>Fale com a gente: {EMAIL_CONTATO}</a>}
       </div>
       </div>
 
       {showTermos && <TermsModal onClose={() => setShowTermos(false)} />}
+      {showPolitica && <TermsModal titulo="Política de Privacidade" texto={POLITICA_TEXTO} onClose={() => setShowPolitica(false)} />}
     </div>
   );
 }
@@ -4355,6 +4412,7 @@ function AccountModal({ user, nomeUsuario, online, backupBusy, ultimoBackup, onB
   const [msgBackup, setMsgBackup] = useState(null); // { ok } | { erro }
   const [previa, setPrevia] = useState(null); // null | { dados } (cancelar assinatura aberto)
   const [busyCancelar, setBusyCancelar] = useState(false);
+  const [legal, setLegal] = useState(null); // null | "termos" | "politica"
   const [abrirExcluir, setAbrirExcluir] = useState(false);
   const [textoExcluir, setTextoExcluir] = useState("");
   const [busyExcluir, setBusyExcluir] = useState(false);
@@ -4557,7 +4615,15 @@ function AccountModal({ user, nomeUsuario, online, backupBusy, ultimoBackup, onB
             <SubmitButton valid={senhaValida} busy={busySenha} label="Salvar nova senha" busyLabel="Salvando…" missing={senhaFaltando.join(", ")} onClick={salvarSenha} />
           </div>
 
-        <div style={{ borderTop: `1px solid ${T.line}` }} className="pt-5 mt-6">
+        <div style={{ borderTop: `1px solid ${T.line}` }} className="pt-4 mt-6 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+          <button onClick={() => setLegal("termos")} style={{ color: T.goldSoft }} className="underline py-2">Termos de Uso</button>
+          <button onClick={() => setLegal("politica")} style={{ color: T.goldSoft }} className="underline py-2">Política de Privacidade</button>
+          {EMAIL_CONTATO && <a href={`mailto:${EMAIL_CONTATO}`} style={{ color: T.goldSoft }} className="underline py-2">Falar com o suporte</a>}
+        </div>
+        {legal === "termos" && <TermsModal onClose={() => setLegal(null)} />}
+        {legal === "politica" && <TermsModal titulo="Política de Privacidade" texto={POLITICA_TEXTO} onClose={() => setLegal(null)} />}
+
+        <div style={{ borderTop: `1px solid ${T.line}` }} className="pt-5 mt-2">
           <p style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-medium mb-1">Excluir minha conta</p>
           <p style={{ color: T.muted }} className="text-xs mb-3">
             Apaga para sempre a sua conta e todos os seus clientes, empréstimos e pagamentos. Não dá para desfazer.
@@ -5854,311 +5920,6 @@ function SummaryBox({ label, value }) {
   );
 }
 
-// ---------------- PAINEL ADMIN (/admin) ----------------
-// Cadastro das contas de quem usa o AGIOPAY. A tela é só a interface: quem
-// decide se a pessoa é admin e quem cria a conta é o servidor (api/admin.js).
-
-async function chamarAdmin(acao, dados = {}) {
-  const { data } = await supabase.auth.getSession();
-  const token = data.session?.access_token;
-  const r = await fetch("/api/admin", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-    body: JSON.stringify({ acao, ...dados }),
-  });
-  let json = {};
-  try {
-    json = await r.json();
-  } catch {
-    json = { erro: "O servidor do painel não respondeu. Confira se a API está publicada e as variáveis de ambiente configuradas." };
-  }
-  if (!r.ok || json.erro) {
-    const e = new Error(json.erro || "Erro inesperado.");
-    e.status = r.status;
-    throw e;
-  }
-  return json;
-}
-
-function gerarSenha() {
-  const chars = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  const arr = new Uint32Array(10);
-  crypto.getRandomValues(arr);
-  return Array.from(arr, (n) => chars[n % chars.length]).join("");
-}
-
-const fmtDataHora = (iso) => (iso ? new Date(iso).toLocaleDateString("pt-BR") : "—");
-
-function AdminPage() {
-  const [session, setSession] = useState(null);
-  const [authLoading, setAuthLoading] = useState(true);
-  const [usuarios, setUsuarios] = useState([]);
-  const [carregando, setCarregando] = useState(false);
-  const [erro, setErro] = useState("");
-  const [semAcesso, setSemAcesso] = useState(false);
-  const [busca, setBusca] = useState("");
-
-  useEffect(() => {
-    supabase.auth.getSession().then(({ data }) => {
-      setSession(data.session);
-      setAuthLoading(false);
-    });
-    const { data: listener } = supabase.auth.onAuthStateChange((_e, s) => setSession(s));
-    return () => listener.subscription.unsubscribe();
-  }, []);
-
-  const carregar = useCallback(async () => {
-    setCarregando(true);
-    setErro("");
-    try {
-      const r = await chamarAdmin("listar");
-      setUsuarios(r.usuarios);
-      setSemAcesso(false);
-    } catch (e) {
-      if (e.status === 403) setSemAcesso(true);
-      else setErro(e.message);
-    }
-    setCarregando(false);
-  }, []);
-
-  const userId = session?.user?.id;
-  useEffect(() => {
-    if (userId) carregar();
-  }, [userId, carregar]);
-
-  if (authLoading) return <CenteredMsg>Carregando…</CenteredMsg>;
-  if (!session) return <AuthScreen permitirEsqueci />;
-
-  if (semAcesso) {
-    return (
-      <div style={{ background: T.ink, fontFamily: "'Inter', system-ui, sans-serif" }} className="min-h-[100dvh] w-full flex items-center justify-center px-4">
-        <div style={CARD} className="w-full max-w-sm rounded-3xl p-7 text-center">
-          <ShieldCheck size={28} style={{ color: T.red, margin: "0 auto 10px" }} />
-          <h1 style={{ fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif", color: T.textPaper }} className="text-xl font-semibold mb-1.5">Sem acesso</h1>
-          <p style={{ color: T.muted }} className="text-sm mb-5">A conta {session.user.email} não é administradora.</p>
-          <div className="flex gap-2">
-            <a href="/" style={{ background: T.paperSoft, color: T.textPaper, border: `1px solid ${T.line}` }} className="flex-1 rounded-full py-2.5 text-sm font-medium">Ir pro app</a>
-            <button onClick={() => supabase.auth.signOut()} style={{ background: T.gold, color: T.onColor }} className="flex-1 rounded-full py-2.5 text-sm font-medium">Trocar conta</button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  const q = busca.trim().toLowerCase();
-  const lista = q ? usuarios.filter((u) => u.email.toLowerCase().includes(q) || u.nome.toLowerCase().includes(q)) : usuarios;
-  const atualizarUsuario = (u) => setUsuarios((us) => us.map((x) => (x.id === u.id ? u : x)));
-
-  return (
-    <div style={{ background: T.ink, fontFamily: "'Inter', system-ui, sans-serif" }} className="min-h-[100dvh] w-full">
-      <div className="max-w-3xl mx-auto px-4 pb-24 pt-6 sm:px-6 sm:pt-8">
-        <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
-          <div className="min-w-0">
-            <h1 style={{ fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif", color: T.textInk }} className="text-base flex items-center gap-2">
-              <Logo /> <span style={{ background: T.gold, color: T.onColor }} className="text-xs font-sans font-semibold rounded-full px-2 py-0.5 uppercase tracking-wide">admin</span>
-            </h1>
-            <p style={{ color: T.muted }} className="text-xs sm:text-sm mt-0.5 truncate">{session.user.email}</p>
-          </div>
-          <div className="flex items-center gap-2">
-            <a href="/" style={{ ...CARD, color: T.textInk, border: `1px solid ${T.line}` }} className="rounded-full px-4 py-2.5 text-sm">Ir pro app</a>
-            <button onClick={() => supabase.auth.signOut()} title="Sair" style={{ ...CARD, color: T.textInk, border: `1px solid ${T.line}` }} className="flex items-center justify-center rounded-full w-10 h-10">
-              <LogOut size={16} />
-            </button>
-          </div>
-        </div>
-
-        <AdminNovoUsuario onCriado={(u) => setUsuarios((us) => [u, ...us])} />
-
-        <div className="flex items-center justify-between gap-2 mb-3 mt-6">
-          <p style={{ color: T.textInk }} className="text-sm font-medium">Contas ({usuarios.length})</p>
-          <button onClick={carregar} style={{ color: T.goldSoft }} className="text-xs underline">{carregando ? "atualizando…" : "atualizar"}</button>
-        </div>
-        <div className="relative mb-3">
-          <Search size={16} style={{ color: T.muted }} className="absolute left-3.5 top-1/2 -translate-y-1/2" />
-          <input value={busca} onChange={(e) => setBusca(e.target.value)} placeholder="Buscar por nome ou email…" style={{ ...CARD, color: T.textInk, border: `1px solid ${T.line}` }} className="w-full rounded-full pl-9 pr-4 py-2.5 text-sm outline-none placeholder:opacity-50" />
-        </div>
-
-        {erro && <div style={{ background: T.redTint, color: T.red, border: "1px solid #F4C7C2" }} className="rounded-xl px-4 py-3 text-sm mb-3">{erro}</div>}
-
-        <div className="space-y-2">
-          {lista.map((u) => (
-            <AdminUsuarioRow key={u.id} usuario={u} euMesmo={u.id === session.user.id} onAtualizado={atualizarUsuario} />
-          ))}
-          {!carregando && lista.length === 0 && (
-            <div style={{ ...CARD, color: T.muted }} className="rounded-2xl p-6 text-center text-sm">Nenhuma conta encontrada.</div>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function AdminNovoUsuario({ onCriado }) {
-  const [nome, setNome] = useState("");
-  const [email, setEmail] = useState("");
-  const [senha, setSenha] = useState(() => gerarSenha());
-  const [busy, setBusy] = useState(false);
-  const [erro, setErro] = useState("");
-  const [criado, setCriado] = useState(null); // { email, senha }
-  const [copiado, setCopiado] = useState(false);
-
-  const faltando = [];
-  if (nome.trim().length < 2) faltando.push("nome");
-  if (!/\S+@\S+\.\S+/.test(email)) faltando.push("email válido");
-  if (senha.length < 6) faltando.push("senha com pelo menos 6 caracteres");
-
-  const criar = async () => {
-    setBusy(true);
-    setErro("");
-    try {
-      const r = await chamarAdmin("criar", { nome: nome.trim(), email: email.trim().toLowerCase(), senha });
-      onCriado(r.usuario);
-      setCriado({ email: r.usuario.email, senha });
-      setCopiado(false);
-      setNome("");
-      setEmail("");
-      setSenha(gerarSenha());
-    } catch (e) {
-      setErro(e.message);
-    }
-    setBusy(false);
-  };
-
-  const textoAcesso = criado ? `Seu acesso ao AGIOPAY:\n${window.location.origin}\nEmail: ${criado.email}\nSenha: ${criado.senha}\n\nNo primeiro acesso, aceite os termos de uso. Depois é só usar.` : "";
-  const copiar = async () => {
-    try {
-      await navigator.clipboard.writeText(textoAcesso);
-      setCopiado(true);
-    } catch {
-      setCopiado(false);
-    }
-  };
-
-  return (
-    <div style={CARD} className="rounded-2xl p-4 sm:p-5">
-      <p style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-lg font-semibold mb-3 flex items-center gap-2">
-        <Plus size={18} /> Cadastrar cliente
-      </p>
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-3">
-        <Field label="Nome">
-          <input style={inputStyle} className="w-full rounded-lg px-3 py-2.5 text-sm outline-none" value={nome} onChange={(e) => setNome(e.target.value)} placeholder="Nome da pessoa" />
-        </Field>
-        <Field label="Email">
-          <input style={inputStyle} type="email" className="w-full rounded-lg px-3 py-2.5 text-sm outline-none" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="pessoa@email.com" />
-        </Field>
-      </div>
-      <Field label="Senha inicial">
-        <div className="flex gap-2">
-          <input style={inputStyle} className="flex-1 rounded-lg px-3 py-2.5 text-sm outline-none" value={senha} onChange={(e) => setSenha(e.target.value)} />
-          <button type="button" onClick={() => setSenha(gerarSenha())} style={{ background: T.paperSoft, color: T.textPaper, border: `1px solid ${T.line}` }} className="rounded-lg px-3 text-xs whitespace-nowrap">Gerar outra</button>
-        </div>
-      </Field>
-      {erro && <p style={{ color: T.red }} className="text-xs mb-3">{erro}</p>}
-      <SubmitButton valid={faltando.length === 0} busy={busy} label="Criar conta" busyLabel="Criando…" missing={faltando.join(", ")} onClick={criar} />
-
-      {criado && (
-        <div style={{ background: T.paperSoft, border: `1px solid ${T.green}` }} className="rounded-xl p-3 mt-4">
-          <p style={{ color: T.green }} className="text-sm font-medium mb-1.5 flex items-center gap-1.5"><Check size={14} /> Conta criada</p>
-          <pre style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-xs whitespace-pre-wrap mb-2">{textoAcesso}</pre>
-          <button onClick={copiar} style={{ background: T.green, color: T.onColor }} className="rounded-full px-4 py-1.5 text-xs font-medium">
-            {copiado ? "Copiado!" : "Copiar pra mandar no WhatsApp"}
-          </button>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function AdminUsuarioRow({ usuario: u, euMesmo, onAtualizado }) {
-  const [trocandoSenha, setTrocandoSenha] = useState(false);
-  const [novaSenha, setNovaSenha] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [msg, setMsg] = useState("");
-  const [erro, setErro] = useState("");
-  const [confirmBloqueio, setConfirmBloqueio] = useState(false);
-
-  const salvarSenha = async () => {
-    setBusy(true);
-    setErro("");
-    setMsg("");
-    try {
-      await chamarAdmin("redefinir_senha", { id: u.id, senha: novaSenha });
-      setMsg(`Senha nova: ${novaSenha}`);
-      setTrocandoSenha(false);
-    } catch (e) {
-      setErro(e.message);
-    }
-    setBusy(false);
-  };
-
-  const alternarBloqueio = async () => {
-    setConfirmBloqueio(false);
-    setBusy(true);
-    setErro("");
-    setMsg("");
-    try {
-      const r = await chamarAdmin(u.bloqueado ? "desbloquear" : "bloquear", { id: u.id });
-      onAtualizado(r.usuario);
-    } catch (e) {
-      setErro(e.message);
-    }
-    setBusy(false);
-  };
-
-  return (
-    <div style={{ ...CARD, opacity: u.bloqueado ? 0.75 : 1 }} className="rounded-2xl px-4 py-3">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="min-w-0">
-          <div style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-medium truncate flex items-center gap-1.5 flex-wrap">
-            {u.nome || "(sem nome)"}
-            {u.admin && <Tag cor={T.goldSoft}>admin</Tag>}
-            {u.bloqueado && <Tag cor={T.red}>bloqueado</Tag>}
-            {!u.ultimoAcesso && <Tag cor={T.muted}>nunca entrou</Tag>}
-          </div>
-          <div style={{ color: T.muted, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-xs mt-0.5 break-all">{u.email}</div>
-          <div style={{ color: T.muted }} className="text-[11px] mt-0.5">criado {fmtDataHora(u.criadoEm)} · último acesso {fmtDataHora(u.ultimoAcesso)}</div>
-        </div>
-        <div className="flex items-center gap-3 shrink-0">
-          <button onClick={() => { setTrocandoSenha((t) => !t); setNovaSenha(gerarSenha()); setMsg(""); }} style={{ color: T.goldSoft }} className="text-xs flex items-center gap-1">
-            <KeyRound size={12} /> Nova senha
-          </button>
-          {!euMesmo && (
-            <button onClick={() => setConfirmBloqueio(true)} disabled={busy} style={{ color: u.bloqueado ? T.green : T.red }} className="text-xs">
-              {u.bloqueado ? "Desbloquear" : "Bloquear"}
-            </button>
-          )}
-        </div>
-      </div>
-
-      {trocandoSenha && (
-        <div className="flex gap-2 mt-2.5">
-          <input style={inputStyle} className="flex-1 rounded-lg px-3 py-2 text-sm outline-none" value={novaSenha} onChange={(e) => setNovaSenha(e.target.value)} />
-          <button onClick={salvarSenha} disabled={busy || novaSenha.length < 6} style={{ background: novaSenha.length >= 6 ? T.green : T.line, color: novaSenha.length >= 6 ? T.onColor : T.muted }} className="rounded-lg px-3 text-xs font-medium disabled:cursor-not-allowed">
-            {busy ? "…" : "Salvar"}
-          </button>
-        </div>
-      )}
-      {msg && <p style={{ color: T.green, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-xs mt-2">{msg}</p>}
-      {erro && <p style={{ color: T.red }} className="text-xs mt-2">{erro}</p>}
-
-      {confirmBloqueio && (
-        <ConfirmModal
-          title={u.bloqueado ? `Desbloquear ${u.nome || u.email}?` : `Bloquear ${u.nome || u.email}?`}
-          message={u.bloqueado
-            ? "A pessoa volta a conseguir entrar no app. Os dados dela continuam como estavam."
-            : "A pessoa não consegue mais entrar no app (em até 1 hora ela é desconectada). Os dados dela NÃO são apagados — dá pra desbloquear depois."}
-          confirmLabel={u.bloqueado ? "Desbloquear" : "Bloquear"}
-          confirmColor={u.bloqueado ? T.green : T.red}
-          cancelLabel="Voltar"
-          onCancel={() => setConfirmBloqueio(false)}
-          onConfirm={alternarBloqueio}
-        />
-      )}
-    </div>
-  );
-}
-
 export default function App() {
-  const ehAdmin = typeof window !== "undefined" && /^\/admin\/?$/.test(window.location.pathname);
-  return <ErrorBoundary>{ehAdmin ? <AdminPage /> : <AppInner />}</ErrorBoundary>;
+  return <ErrorBoundary><AppInner /></ErrorBoundary>;
 }
