@@ -4,11 +4,11 @@
 //   versão nova depois de um deploy); sem internet, usa a última cópia salva.
 // - Arquivos do app (/assets/*, ícones, fontes): usa a cópia salva e só baixa
 //   se ainda não tiver. Os nomes mudam a cada deploy, então nunca fica velho.
-// - Dados (Supabase) e a API do /admin: NUNCA passam por cache aqui. Os dados
+// - Dados (Supabase) e as rotas /api: NUNCA passam por cache aqui. Os dados
 //   offline ficam guardados pelo próprio app, não pelo service worker.
 
-const CACHE = "agiopay-v2";
-const SHELL = ["/", "/index.html", "/manifest.json", "/icons/icon-192.png", "/icons/icon-512.png", "/icons/favicon-64.png"];
+const CACHE = "agiopay-v3"; // v3: ícones novos (a marca mudou). Mudar este número faz o celular baixar os arquivos de novo.
+const SHELL = ["/", "/index.html", "/manifest.json", "/icons/icon-192.png", "/icons/icon-512.png", "/icons/favicon-64.png", "/icons/favicon.svg"];
 const MAX_ASSETS = 60;
 
 self.addEventListener("install", (event) => {
