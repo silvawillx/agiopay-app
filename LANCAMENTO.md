@@ -42,6 +42,15 @@ Apague as que não são mais usadas: `ADMIN_EMAILS` e `ASAAS_VALOR_MENSAL`.
 - [ ] Restaurar um backup grande e ver a sugestão de plano.
 - [ ] Excluir a conta de teste.
 
+## Reembolsos: o Asaas devolve do SEU saldo
+O estorno de um pagamento sai do saldo da sua conta no Asaas. Se o saldo disponível for menor que o valor
+a devolver, o Asaas recusa ("não há saldo suficiente"). Foi o que aconteceu no teste real. Nesse caso o app
+cancela a assinatura (sem nova cobrança), a pessoa fica com o plano até o fim do período e o pedido fica
+marcado no banco. Para evitar isso:
+- mantenha no Asaas um **saldo de reserva** que cubra alguns reembolsos (veja no painel se há a opção de adicionar saldo);
+- ou estorne depois, **pelo painel do Asaas** (Cobranças → abrir a cobrança → Estornar). O AGIOPAY recebe o aviso,
+  tira o plano da pessoa, marca o reembolso como usado e limpa o pedido pendente sozinho.
+
 ## Acompanhar depois de abrir
 - **Reembolsos que não deram certo** ficam marcados no banco. Consulta no SQL Editor do Supabase:
   `select user_id, plano, reembolso_pendente_em from assinaturas where reembolso_pendente_em is not null;`
