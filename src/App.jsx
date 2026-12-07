@@ -873,11 +873,13 @@ function AppInner() {
   const [formaPag, setFormaPag] = useState("PIX"); // PIX | CREDIT_CARD | BOLETO
   const [pixPagamento, setPixPagamento] = useState(null); // null | { pix, url, plano }
   const [confirmando, setConfirmando] = useState(false); // voltou do pagamento: conferindo
-  const executarAssinatura = async (cpfCnpj, plano) => {
+  const [formaModal, setFormaModal] = useState(null); // null | { plano }: "como você quer pagar?" de um plano já escolhido
+  const executarAssinatura = async (cpfCnpj, plano, forma = formaPag) => {
     setAssinando(true);
     setErroAssinatura("");
     try {
-      const j = await iniciarAssinatura(cpfCnpj, plano, formaPag);
+      const j = await iniciarAssinatura(cpfCnpj, plano, forma);
+      setFormaModal(null);
       if (j.pix) {
         // a assinatura acabou de ser criada: relê para o app já saber o número dela e conferir o pagamento sozinho
         await carregarAssinatura();
@@ -954,7 +956,8 @@ function AppInner() {
   const pagamentoPendente = !!assinatura?.plano && !!assinatura?.asaas_subscription_id && (assinatura.status === "gratis" || assinatura.status === "atrasada");
   const modaisPlano = (
     <>
-      {pixPagamento && <PixModal info={pixPagamento} planos={planos} onClose={() => setPixPagamento(null)} />}
+      {pixPagamento && <PixModal info={pixPagamento} planos={planos} onClose={() => setPixPagamento(null)} onTrocar={() => { setErroAssinatura(""); setFormaModal({ plano: pixPagamento.plano }); setPixPagamento(null); }} />}
+      {formaModal && <FormaPagamentoModal plano={planos.find((x) => x.id === formaModal.plano)} busy={assinando} erro={erroAssinatura} onEscolher={(forma) => { setFormaPag(forma); executarAssinatura("", formaModal.plano, forma); }} onClose={() => setFormaModal(null)} />}
       {showPlanos && <EscolherPlano planos={planos} info={infoPlano} forma={formaPag} onForma={setFormaPag} motivo={showPlanos.motivo} sugestao={showPlanos.sugestao} busy={assinando} erro={erroAssinatura} onEscolher={escolherPlano} onClose={() => { restauracaoPendente.current = null; setShowPlanos(null); }} />}
       {pedirDoc && <PedirDocumento busy={assinando} onCancelar={() => setPedirDoc(null)} onConfirmar={(d) => { const pl = pedirDoc.plano; setPedirDoc(null); executarAssinatura(d, pl); }} />}
     </>
@@ -2020,7 +2023,7 @@ function AppInner() {
           <div style={{ background: T.amberTint, color: T.textPaper, border: "1px solid #F3D9B1" }} className="rounded-xl px-4 py-3 text-sm mb-4 flex flex-wrap items-center justify-between gap-2">
             <span>{assinatura.status === "atrasada" ? "Pagamento em atraso" : "Falta pagar"} do plano <b>{(planos.find((x) => x.id === assinatura.plano) || {}).nome || assinatura.plano}</b>.</span>
             <span className="flex flex-wrap items-center gap-x-3">
-              <button onClick={() => executarAssinatura("", assinatura.plano)} disabled={assinando} style={{ background: T.gold, color: T.onColor }} className="rounded-full px-4 py-2.5 text-xs font-medium disabled:opacity-50">{assinando ? "Aguarde…" : "Pagar agora"}</button>
+              <button onClick={() => { setErroAssinatura(""); setFormaModal({ plano: assinatura.plano }); }} style={{ background: T.gold, color: T.onColor }} className="rounded-full px-4 py-2.5 text-xs font-medium">Pagar agora</button>
               <button onClick={atualizarAssinatura} style={{ color: T.goldSoft }} className="text-xs font-semibold underline py-2.5">Já paguei, atualizar</button>
             </span>
           </div>
@@ -2650,8 +2653,38 @@ function AvisoPlano({ info, onVerPlanos }) {
   );
 }
 
+// "como você quer pagar?" para quem já escolheu o plano e ainda não pagou (ou quer trocar a forma)
+function FormaPagamentoModal({ plano, busy, erro, onEscolher, onClose }) {
+  const opcoes = [
+    ["PIX", "PIX", "Aparece aqui mesmo. Você paga todo mês."],
+    ["CREDIT_CARD", "Cartão de crédito", "Renova sozinho todo mês."],
+    ["BOLETO", "Boleto", "Você paga todo mês."],
+  ];
+  return (
+    <div className="fixed inset-0 z-[65] flex items-end sm:items-center justify-center">
+      <div onClick={() => { if (!busy) onClose(); }} className="absolute inset-0" style={{ background: "rgba(0,0,0,0.55)" }} />
+      <div style={{ background: T.paper }} className="relative w-full sm:max-w-sm rounded-t-3xl sm:rounded-3xl p-5 max-h-[92dvh] overflow-y-auto">
+        <div className="flex items-center justify-between mb-1">
+          <h2 style={{ color: T.textPaper, fontFamily: "'Fraunces', serif" }} className="text-xl font-semibold">Como você quer pagar?</h2>
+          <button onClick={onClose} disabled={busy} aria-label="Fechar" className="p-2 -m-2"><X size={20} style={{ color: T.muted }} /></button>
+        </div>
+        <p style={{ color: T.muted }} className="text-xs mb-3">{plano ? `Plano ${plano.nome} · ${fmt(plano.valor)}/mês. ` : ""}Você pode trocar a forma de pagamento quando quiser, enquanto não pagar.</p>
+        <div className="space-y-2">
+          {opcoes.map(([k, nome, dica]) => (
+            <button key={k} onClick={() => onEscolher(k)} disabled={busy} style={{ ...CARD, color: T.textPaper }} className="w-full rounded-2xl p-3.5 text-left disabled:opacity-50">
+              <span className="block font-semibold text-sm">{busy ? "Aguarde…" : nome}</span>
+              <span style={{ color: T.muted }} className="block text-xs mt-0.5">{dica}</span>
+            </button>
+          ))}
+        </div>
+        {erro && <p style={{ color: T.red }} className="text-xs mt-3">{erro}</p>}
+      </div>
+    </div>
+  );
+}
+
 // pagamento por PIX sem sair do app: QR Code, copia-e-cola e confirmação automática
-function PixModal({ info, planos, onClose }) {
+function PixModal({ info, planos, onClose, onTrocar }) {
   const [copiado, setCopiado] = useState(false);
   const pl = planos.find((x) => x.id === info.plano);
   const copiar = async () => {
@@ -2680,7 +2713,8 @@ function PixModal({ info, planos, onClose }) {
         </div>
         <p style={{ color: T.goldSoft }} className="text-xs mt-3 flex items-center gap-1.5"><RefreshCw size={12} className="animate-spin" /> Aguardando o pagamento… confirmamos sozinho, é só pagar.</p>
         {info.pix.expiraEm && <p style={{ color: T.muted }} className="text-[11px] mt-1">Este PIX vale até {String(info.pix.expiraEm).slice(0, 10).split("-").reverse().join("/")}.</p>}
-        {info.url && <a href={info.url} target="_blank" rel="noreferrer" style={{ color: T.muted }} className="block text-[11px] underline mt-3 py-1">Prefere pagar pela página do Asaas?</a>}
+        <button onClick={onTrocar} style={{ ...CARD, color: T.textPaper }} className="w-full rounded-full py-2.5 text-sm font-medium mt-4">Pagar com cartão ou boleto</button>
+        {info.url && <a href={info.url} target="_blank" rel="noreferrer" style={{ color: T.muted }} className="block text-[11px] underline mt-2 py-1">Abrir esta cobrança na página do Asaas</a>}
       </div>
     </div>
   );
