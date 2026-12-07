@@ -827,7 +827,7 @@ function AppInner() {
   const [erroAssinatura, setErroAssinatura] = useState("");
   const carregarAssinatura = useCallback(async () => {
     if (!userId) { setAssinatura(null); return; }
-    const { data, error: errA } = await supabase.from("assinaturas").select("status, plano, asaas_customer_id, asaas_subscription_id").eq("user_id", userId).maybeSingle();
+    const { data, error: errA } = await supabase.from("assinaturas").select("status, plano, valido_ate, asaas_customer_id, asaas_subscription_id").eq("user_id", userId).maybeSingle();
     if (!errA) setAssinatura(data || null);
   }, [userId]);
   const assinaturaRef = useRef(null);
@@ -908,6 +908,17 @@ function AppInner() {
       {pedirDoc && <PedirDocumento busy={assinando} onCancelar={() => setPedirDoc(null)} onConfirmar={(d) => { const pl = pedirDoc.plano; setPedirDoc(null); executarAssinatura(d, pl); }} />}
     </>
   );
+  const cancelarPlano = async () => {
+    try {
+      const j = await cancelarAssinaturaServidor();
+      await carregarAssinatura();
+      return { ok: j.validoAte ? `Assinatura cancelada. Você continua com o plano até ${dataBR(j.validoAte)} e não será mais cobrado.` : "Assinatura cancelada. Você não será mais cobrado e voltou ao plano Grátis." };
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      console.error("AGIOPAY — erro ao cancelar a assinatura:", e);
+      return { erro: e.amigavel ? e.message : "Não deu para cancelar agora. Nada foi alterado. Tente de novo." };
+    }
+  };
   // backup ou planilha que não cabe no plano: abre a escolha de plano já com a sugestão
   const restauracaoPendente = useRef(null);
   const conferirLimite = (novos, origem) => {
@@ -2114,6 +2125,7 @@ function AppInner() {
           planoInfo={infoPlano}
           onVerPlanos={() => { setShowAccount(false); setShowPlanos({}); }}
           onAtualizarPlano={atualizarAssinatura}
+          onCancelarPlano={cancelarPlano}
         />
       )}
 
@@ -2343,7 +2355,9 @@ const rotuloLimite = (p) => (p.limite == null ? "Clientes ilimitados" : `Até ${
 // liberada = ilimitado; ativa = plano pago; qualquer outra situação volta ao Grátis
 function avaliarPlano(a, planos, usados) {
   if (!a) return { conhecida: false };
-  const id = a.status === "liberada" ? "ilimitado" : a.status === "ativa" && a.plano ? a.plano : "gratis";
+  // cancelou, mas o período que já pagou ainda não acabou: continua com o plano até lá
+  const cancelando = a.status === "cancelada" && !!a.plano && !!a.valido_ate && new Date(a.valido_ate) > new Date();
+  const id = a.status === "liberada" ? "ilimitado" : (a.status === "ativa" || cancelando) && a.plano ? a.plano : "gratis";
   const plano = planos.find((p) => p.id === id) || planos[0];
   const limite = plano.limite;
   return {
@@ -2356,10 +2370,30 @@ function avaliarPlano(a, planos, usados) {
     usados,
     liberada: a.status === "liberada",
     pagante: a.status === "ativa",
+    cancelando,
+    validoAte: cancelando ? a.valido_ate : null,
+    podeCancelar: !!a.asaas_subscription_id && (a.status === "ativa" || a.status === "atrasada"),
     excedeu: limite != null && usados > limite,
     noLimite: limite != null && usados >= limite,
     perto: limite != null && usados >= Math.ceil(limite * 0.8),
   };
+}
+
+const dataBR = (iso) => new Date(iso).toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo" });
+
+// pede ao servidor para encerrar a assinatura no Asaas (o plano vale até o fim do período já pago)
+async function cancelarAssinaturaServidor() {
+  const { data } = await supabase.auth.getSession();
+  const token = data.session?.access_token;
+  if (!token) throw new Error("sem sessão");
+  const r = await fetch("/api/cancelar-assinatura", { method: "POST", headers: { Authorization: `Bearer ${token}` } });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const e = new Error(j.erro || "não deu para cancelar");
+    e.amigavel = !!j.erro;
+    throw e;
+  }
+  return j;
 }
 
 // pede ao servidor o link de pagamento do plano e leva o usuário até ele
@@ -2492,8 +2526,9 @@ function SuaConta({ info, clientes, diasSemBackup, online, backupBusy, onBackup,
           ) : (
             <p style={{ color: T.muted }} className="text-xs mt-1">Clientes ilimitados.</p>
           )}
+          {info.cancelando && <p style={{ color: T.amber }} className="text-xs mt-1.5">Cancelado: o plano vale até {dataBR(info.validoAte)}.</p>}
           {!info.liberada && (
-            <button onClick={onPlanos} style={{ color: T.goldSoft }} className="mt-2 text-xs font-semibold underline py-2">{info.pagante ? "Mudar de plano" : "Conhecer os planos"}</button>
+            <button onClick={onPlanos} style={{ color: T.goldSoft }} className="mt-2 text-xs font-semibold underline py-2">{info.pagante ? "Mudar de plano" : info.cancelando ? "Reativar" : "Conhecer os planos"}</button>
           )}
         </div>
       )}
@@ -2552,7 +2587,7 @@ function EscolherPlano({ planos, info, onEscolher, onClose, busy, erro, motivo, 
 
         <div className="space-y-2.5">
           {planos.map((p) => {
-            const atual = p.id === info.planoId;
+            const atual = p.id === info.planoId && !info.cancelando; // cancelando: pode "reativar" o mesmo plano
             const pequeno = !cabe(p);
             const sugerido = p.id === recomendado;
             return (
@@ -2569,7 +2604,7 @@ function EscolherPlano({ planos, info, onEscolher, onClose, busy, erro, motivo, 
                     style={{ background: atual || pequeno ? T.line : T.green, color: atual || pequeno ? T.muted : T.onColor }}
                     className="mt-2.5 w-full rounded-full py-2.5 text-xs font-medium disabled:cursor-not-allowed"
                   >
-                    {busy ? "Aguarde…" : atual && !pequeno ? "Plano atual" : pequeno ? `Não comporta ${plural(precisa)}` : info.pagante ? "Mudar para este plano" : "Assinar"}
+                    {busy ? "Aguarde…" : atual && !pequeno ? "Plano atual" : pequeno ? `Não comporta ${plural(precisa)}` : info.cancelando && p.id === info.planoId ? "Reativar este plano" : info.pagante ? "Mudar para este plano" : "Assinar"}
                   </button>
                 )}
               </div>
@@ -3758,6 +3793,7 @@ function PlanosPublico({ planos, onComecar, onEntrar }) {
     ["O que conta como cliente?", "Cada pessoa cadastrada na aba Clientes. Os empréstimos e pagamentos dela não contam a mais."],
     ["E se eu passar do limite do plano?", "Você não perde nada. Continua vendo, baixando e apagando seus dados. Para cadastrar mais clientes, escolha um plano maior."],
     ["Posso trocar de plano?", "Sim, em Minha conta, quando quiser. O limite novo vale na hora e o valor novo vale a partir da próxima cobrança."],
+    ["Posso cancelar?", "Sim, sozinho, em Minha conta. Você deixa de ser cobrado e continua com o plano até o fim do período que já pagou. Depois volta ao Grátis, e nenhum dado é apagado."],
     ["Como eu pago?", "Por PIX, boleto ou cartão, na página segura do Asaas. O AGIOPAY não vê nem guarda os dados do seu cartão."],
     ["Já tenho um backup com muitos clientes.", "Ao restaurar, o AGIOPAY confere o tamanho do arquivo antes de gravar e sugere o plano certo. Nada é gravado até você escolher."],
   ];
@@ -4089,10 +4125,13 @@ function AuthScreen({ permitirEsqueci = false, permitirCadastro = false, embutid
   );
 }
 
-function AccountModal({ user, nomeUsuario, online, backupBusy, ultimoBackup, onBaixarBackup, onRestaurarBackup, onClose, onUpdated, planoInfo, onVerPlanos, onAtualizarPlano }) {
+function AccountModal({ user, nomeUsuario, online, backupBusy, ultimoBackup, onBaixarBackup, onRestaurarBackup, onClose, onUpdated, planoInfo, onVerPlanos, onAtualizarPlano, onCancelarPlano }) {
   const [showTabela, setShowTabela] = useState(false);
   const [arquivoRestaurar, setArquivoRestaurar] = useState(null);
   const [msgBackup, setMsgBackup] = useState(null); // { ok } | { erro }
+  const [confirmarCancelar, setConfirmarCancelar] = useState(false);
+  const [busyCancelar, setBusyCancelar] = useState(false);
+  const [msgPlano, setMsgPlano] = useState(null); // { ok } | { erro }
   const [nome, setNome] = useState(nomeUsuario || "");
   const [novaSenha, setNovaSenha] = useState("");
   const [confirmSenha, setConfirmSenha] = useState("");
@@ -4172,13 +4211,41 @@ function AccountModal({ user, nomeUsuario, online, backupBusy, ultimoBackup, onB
               <p style={{ color: T.muted }} className="text-xs mb-3">{planoInfo.liberada ? "Clientes ilimitados, sem cobrança." : `Clientes ilimitados (${planoInfo.usados} cadastrados).`}</p>
             )}
             {planoInfo.status === "atrasada" && <p style={{ color: T.red }} className="text-xs mb-3">Pagamento em atraso: enquanto isso vale o plano Grátis.</p>}
+            {planoInfo.cancelando && <p style={{ color: T.amber }} className="text-xs mb-3">Assinatura cancelada: o plano {planoInfo.plano.nome} vale até {dataBR(planoInfo.validoAte)}. Depois disso volta ao Grátis. Você pode reativar quando quiser.</p>}
+            {msgPlano?.ok && <p style={{ color: T.green }} className="text-xs mb-3">{msgPlano.ok}</p>}
+            {msgPlano?.erro && <p style={{ color: T.red }} className="text-xs mb-3">{msgPlano.erro}</p>}
             {!planoInfo.liberada && (
               <div className="flex flex-wrap items-center gap-3">
-                <button onClick={onVerPlanos} style={{ background: T.green, color: T.onColor }} className="rounded-full px-4 py-2.5 text-xs font-medium">{planoInfo.pagante ? "Mudar de plano" : "Ver planos"}</button>
+                <button onClick={onVerPlanos} style={{ background: T.green, color: T.onColor }} className="rounded-full px-4 py-2.5 text-xs font-medium">{planoInfo.pagante ? "Mudar de plano" : planoInfo.cancelando ? "Reativar" : "Ver planos"}</button>
                 <button onClick={onAtualizarPlano} style={{ color: T.muted }} className="text-xs underline py-2.5">Já paguei? Atualizar</button>
+                {planoInfo.podeCancelar && <button onClick={() => { setMsgPlano(null); setConfirmarCancelar(true); }} style={{ color: T.red }} className="text-xs underline py-2.5">Cancelar assinatura</button>}
               </div>
             )}
           </div>
+        )}
+
+        {confirmarCancelar && (
+          <ConfirmModal
+            title="Cancelar a assinatura?"
+            message={
+              (planoInfo.status === "atrasada"
+                ? "Você deixa de ser cobrado. Como o pagamento está em atraso, o plano Grátis (até 10 clientes) já vale agora."
+                : `Você deixa de ser cobrado e continua com o plano ${planoInfo.plano.nome} até o fim do período que já pagou. Depois volta ao plano Grátis (até 10 clientes).`) +
+              (planoInfo.usados > 10 ? ` Você tem ${planoInfo.usados} clientes: acima de 10 só dá para consultar, baixar e apagar até assinar de novo.` : "") +
+              " Nenhum dado é apagado."
+            }
+            confirmLabel={busyCancelar ? "Cancelando…" : "Cancelar assinatura"}
+            cancelLabel="Manter assinatura"
+            onCancel={() => { if (!busyCancelar) setConfirmarCancelar(false); }}
+            onConfirm={async () => {
+              if (busyCancelar) return;
+              setBusyCancelar(true);
+              const r = await onCancelarPlano();
+              setBusyCancelar(false);
+              setConfirmarCancelar(false);
+              setMsgPlano(r);
+            }}
+          />
         )}
 
         {planoInfo?.liberada && <DiagnosticoCobranca />}

@@ -28,6 +28,8 @@ export async function iniciarAssinatura({ supa, asaas, usuario, cpfCnpj, plano, 
   if (!ass) throw new ErroHttp(404, "Sua conta ainda não tem assinatura registrada. Saia e entre de novo.");
   if (ass.status === "liberada") throw new ErroHttp(409, "Sua conta já está liberada.");
   if (ass.status === "ativa" && ass.plano === escolhido.id) throw new ErroHttp(409, `Você já está no plano ${escolhido.nome}.`);
+  // cancelou, mas o período que já pagou ainda não acabou: reativar não cobra de novo agora
+  const aindaVale = ass.status === "cancelada" && !!ass.valido_ate && new Date(ass.valido_ate) > agora;
 
   // não deixa escolher um plano menor do que a quantidade de clientes que a pessoa já tem
   if (escolhido.limite != null) {
@@ -67,18 +69,24 @@ export async function iniciarAssinatura({ supa, asaas, usuario, cpfCnpj, plano, 
       customer: clienteId,
       billingType: "UNDEFINED", // quem paga escolhe PIX, boleto ou cartão
       value: escolhido.valor,
-      nextDueDate: dataSP(agora),
+      nextDueDate: aindaVale ? dataSP(new Date(ass.valido_ate)) : dataSP(agora), // reativando: a 1ª cobrança é só quando o período pago acaba
       cycle: "MONTHLY",
       description: `Assinatura AGIOPAY — plano ${escolhido.nome}`,
       externalReference: usuario.id,
     });
     assinaturaId = s.id;
   }
-  const { error: e2 } = await supa.from("assinaturas").update({ asaas_subscription_id: assinaturaId, plano: escolhido.id, atualizado_em: new Date().toISOString() }).eq("user_id", usuario.id);
+  const { error: e2 } = await supa.from("assinaturas").update({
+    asaas_subscription_id: assinaturaId,
+    plano: escolhido.id,
+    valido_ate: null,
+    ...(aindaVale ? { status: "ativa" } : {}),
+    atualizado_em: new Date().toISOString(),
+  }).eq("user_id", usuario.id);
   if (e2) throw e2;
 
-  // quem já paga só trocou de plano: não tem cobrança nova pra pagar agora
-  if (ass.status === "ativa") return { trocouPlano: true, plano: escolhido.id };
+  // quem já paga só trocou de plano (ou reativou dentro do período pago): não tem cobrança nova pra pagar agora
+  if (ass.status === "ativa" || aindaVale) return { trocouPlano: true, plano: escolhido.id };
 
   // 3) link da cobrança em aberto
   const lista = await asaas.cobrancasDaAssinatura(assinaturaId);
@@ -120,7 +128,7 @@ export async function tratarEvento({ supa, corpo, agora = new Date() }) {
   if (!linha) return { ok: true, ignorado: "assinatura não encontrada" };
   if (linha.status === "liberada") return { ok: true, ignorado: "conta liberada nunca muda" };
 
-  const { error } = await supa.from("assinaturas").update({ status: novo, atualizado_em: agora.toISOString() }).eq("user_id", linha.user_id);
+  const { error } = await supa.from("assinaturas").update({ status: novo, ...(novo === "ativa" ? { valido_ate: null } : {}), atualizado_em: agora.toISOString() }).eq("user_id", linha.user_id);
   if (error) throw error;
   return { ok: true, status: novo };
 }
@@ -155,4 +163,41 @@ export async function sincronizarAssinatura({ supa, asaas, usuario, agora = new 
   const { error: e2 } = await supa.from("assinaturas").update({ status: novo, atualizado_em: agora.toISOString() }).eq("user_id", usuario.id);
   if (e2) throw e2;
   return { status: novo, mudou: true };
+}
+
+// ---- cancelar a assinatura (quem paga cancela sozinho) ----
+// A pessoa continua com o plano até o fim do período que já pagou (a data da próxima cobrança).
+// Depois disso a conta volta ao Grátis. Nada é apagado.
+export async function cancelarAssinatura({ supa, asaas, usuario, agora = new Date() }) {
+  const { data: ass, error } = await supa.from("assinaturas").select("*").eq("user_id", usuario.id).maybeSingle();
+  if (error) throw error;
+  if (!ass) throw new ErroHttp(404, "Sua conta ainda não tem assinatura registrada.");
+  if (ass.status === "liberada") throw new ErroHttp(409, "Sua conta é liberada: não há assinatura para cancelar.");
+  if (!ass.asaas_subscription_id || !["ativa", "atrasada"].includes(ass.status)) {
+    throw new ErroHttp(409, "Você não tem uma assinatura ativa para cancelar.");
+  }
+
+  // até quando o que foi pago vale: só se a conta está em dia e o Asaas informa a próxima cobrança
+  let validoAte = null;
+  if (ass.status === "ativa") {
+    try {
+      const s = await asaas.obterAssinatura(ass.asaas_subscription_id);
+      if (s.status === "ACTIVE" && !s.deleted && s.nextDueDate) {
+        const d = new Date(`${s.nextDueDate}T23:59:59-03:00`);
+        if (!Number.isNaN(d.getTime()) && d > agora) validoAte = d.toISOString();
+      }
+    } catch (e) {
+      if (e.status !== 404) throw e;
+    }
+  }
+
+  // primeiro cancela no Asaas (se falhar, nada muda aqui); se lá já não existe, segue
+  try {
+    await asaas.cancelarAssinatura(ass.asaas_subscription_id);
+  } catch (e) {
+    if (e.status !== 404) throw e;
+  }
+  const { error: e2 } = await supa.from("assinaturas").update({ status: "cancelada", valido_ate: validoAte, atualizado_em: agora.toISOString() }).eq("user_id", usuario.id);
+  if (e2) throw e2;
+  return { ok: true, validoAte };
 }

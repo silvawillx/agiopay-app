@@ -32,9 +32,11 @@ create table if not exists public.assinaturas (
   asaas_customer_id text,
   asaas_subscription_id text,
   plano text,
+  valido_ate timestamptz, -- quem cancelou continua com o plano até aqui (fim do período já pago)
   atualizado_em timestamptz not null default now()
 );
 alter table public.assinaturas add column if not exists plano text;
+alter table public.assinaturas add column if not exists valido_ate timestamptz;
 alter table public.assinaturas alter column status set default 'gratis';
 alter table public.assinaturas drop constraint if exists assinaturas_status_check;
 alter table public.assinaturas drop constraint if exists assinaturas_plano_check;
@@ -61,11 +63,13 @@ language sql immutable set search_path = public as $$
   select case p when 'basico' then 50 when 'profissional' then 100 when 'ilimitado' then 2147483647 else 10 end
 $$;
 
--- plano que vale hoje: liberada = ilimitado; ativa = plano pago; qualquer outra situação = grátis
+-- plano que vale hoje: liberada = ilimitado; ativa = plano pago; cancelada dentro do período
+-- já pago = o plano que ela tinha; qualquer outra situação = grátis
 create or replace function public.plano_efetivo(uid uuid) returns text
 language sql stable security definer set search_path = public as $$
   select coalesce((select case when a.status = 'liberada' then 'ilimitado'
                                when a.status = 'ativa' and a.plano is not null then a.plano
+                               when a.status = 'cancelada' and a.plano is not null and a.valido_ate > now() then a.plano
                                else 'gratis' end
                    from public.assinaturas a where a.user_id = uid), 'gratis')
 $$;

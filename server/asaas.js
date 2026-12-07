@@ -33,6 +33,8 @@ export function criarAsaas({ apiKey, ambiente = "sandbox", fetchImpl = globalThi
     // troca o valor da assinatura (e das cobranças ainda não pagas, se updatePendingPayments)
     atualizarAssinatura: (id, dados) => chamar("PUT", `/subscriptions/${encodeURIComponent(id)}`, dados),
     obterAssinatura: (id) => chamar("GET", `/subscriptions/${encodeURIComponent(id)}`),
+    // encerra a assinatura: não gera mais cobranças
+    cancelarAssinatura: (id) => chamar("DELETE", `/subscriptions/${encodeURIComponent(id)}`),
     cobrancasDaAssinatura: (id) => chamar("GET", `/subscriptions/${encodeURIComponent(id)}/payments`),
   };
 }
