@@ -4212,7 +4212,7 @@ function AccountModal({ user, nomeUsuario, online, backupBusy, ultimoBackup, onB
             )}
             {planoInfo.status === "atrasada" && <p style={{ color: T.red }} className="text-xs mb-3">Pagamento em atraso: enquanto isso vale o plano Grátis.</p>}
             {planoInfo.cancelando && <p style={{ color: T.amber }} className="text-xs mb-3">Assinatura cancelada: o plano {planoInfo.plano.nome} vale até {dataBR(planoInfo.validoAte)}. Depois disso volta ao Grátis. Você pode reativar quando quiser.</p>}
-            {msgPlano?.ok && <p style={{ color: T.green }} className="text-xs mb-3">{msgPlano.ok}</p>}
+            {msgPlano?.ok && !planoInfo.cancelando && <p style={{ color: T.green }} className="text-xs mb-3">{msgPlano.ok}</p>}
             {msgPlano?.erro && <p style={{ color: T.red }} className="text-xs mb-3">{msgPlano.erro}</p>}
             {!planoInfo.liberada && (
               <div className="flex flex-wrap items-center gap-3">
