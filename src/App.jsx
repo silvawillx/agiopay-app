@@ -1769,7 +1769,7 @@ function AppInner() {
   }
 
   if (!user) {
-    return <AuthScreen permitirEsqueci permitirCadastro />;
+    return <Publico />;
   }
 
   if (recoveryMode) {
@@ -1867,7 +1867,18 @@ function AppInner() {
         </nav>
 
         <div className="mt-auto space-y-1">
-          <p style={{ color: T.navMuted }} className="px-3 pb-1 text-[11px] uppercase tracking-wider font-semibold">Exportar</p>
+          <p style={{ color: T.navMuted }} className="px-3 pb-1 text-[11px] uppercase tracking-wider font-semibold">Minha conta</p>
+          {infoPlano.conhecida && (
+            <button onClick={() => setShowPlanos({})} style={{ color: T.navMuted }} className="w-full flex items-center gap-3 rounded-xl px-3 py-2 text-sm hover:text-white transition-colors">
+              <Wallet size={17} /> Meu plano
+              <span className="ml-auto text-xs">{infoPlano.limite != null ? `${infoPlano.usados}/${infoPlano.limite}` : "ilimitado"}</span>
+            </button>
+          )}
+          <button onClick={() => setShowAccount(true)} style={{ color: diasSemBackup >= 7 && clients.length > 0 ? T.navAccent : T.navMuted }} className="w-full flex items-center gap-3 rounded-xl px-3 py-2 text-sm hover:text-white transition-colors">
+            <HardDriveDownload size={17} /> Backup
+            <span className="ml-auto text-xs">{diasSemBackup === Infinity ? "nunca" : diasSemBackup === 0 ? "hoje" : `${diasSemBackup}d`}</span>
+          </button>
+          <p style={{ color: T.navMuted }} className="px-3 pt-3 pb-1 text-[11px] uppercase tracking-wider font-semibold">Exportar</p>
           <button onClick={exportarCSV} style={{ color: T.navMuted }} className="w-full flex items-center gap-3 rounded-xl px-3 py-2 text-sm hover:text-white transition-colors">
             <Sheet size={17} /> Planilha (CSV)
           </button>
@@ -1950,18 +1961,6 @@ function AppInner() {
           />
         ) : (
           <>
-            {view === "hoje" && clients.length > 0 && diasSemBackup !== null && diasSemBackup >= 7 && (
-              <div style={{ background: T.amberTint, color: T.textPaper, border: "1px solid #F3D9B1" }} className="rounded-xl px-4 py-3 text-sm mb-4 flex flex-wrap items-center justify-between gap-2">
-                <span className="flex items-center gap-2">
-                  <HardDriveDownload size={15} style={{ color: T.amber }} className="shrink-0" />
-                  {diasSemBackup === Infinity ? "Você ainda não fez nenhum backup." : `Seu último backup foi há ${diasSemBackup} dias.`}
-                </span>
-                <button onClick={baixarBackup} disabled={!online || backupBusy} style={{ background: T.gold, color: T.onColor }} className="rounded-full px-3 py-1 text-xs font-medium disabled:opacity-50">
-                  {backupBusy ? "Gerando…" : "Baixar backup agora"}
-                </button>
-              </div>
-            )}
-
             {view === "hoje" && (
               <Hoje
                 dados={hojeDados}
@@ -1969,6 +1968,9 @@ function AppInner() {
                 onBaixarParcela={baixarParcela}
                 onCancelarBaixa={cancelarBaixa}
               />
+            )}
+            {view === "hoje" && (
+              <SuaConta info={infoPlano} clientes={clients.length} diasSemBackup={diasSemBackup} online={online} backupBusy={backupBusy} onBackup={baixarBackup} onConta={() => setShowAccount(true)} onPlanos={() => setShowPlanos({})} />
             )}
 
             {view === "caixa" && <Caixa clients={enriched} onAbrirCliente={(clienteId) => setSelectedId(clienteId)} />}
@@ -2464,6 +2466,44 @@ function PedirDocumento({ onConfirmar, onCancelar, busy }) {
           <button onClick={() => onConfirmar(d)} disabled={!docValido(doc) || busy} style={{ background: docValido(doc) ? T.green : T.line, color: docValido(doc) ? T.onColor : T.muted }} className="flex-1 rounded-full py-2.5 text-sm font-medium disabled:cursor-not-allowed">
             {busy ? "Aguarde…" : "Continuar"}
           </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// atalhos de plano e backup, sempre à vista na aba Hoje
+function SuaConta({ info, clientes, diasSemBackup, online, backupBusy, onBackup, onConta, onPlanos }) {
+  const velho = clientes > 0 && diasSemBackup >= 7;
+  const quando = diasSemBackup === Infinity ? "Nenhum backup ainda" : diasSemBackup === 0 ? "Backup feito hoje" : `Último backup há ${diasSemBackup} dia${diasSemBackup === 1 ? "" : "s"}`;
+  return (
+    <div className="grid gap-3 sm:grid-cols-2 mt-6">
+      {info.conhecida && (
+        <div style={CARD} className="rounded-2xl p-4">
+          <p style={{ color: T.muted }} className="text-[11px] uppercase tracking-wide font-semibold">Seu plano</p>
+          <p style={{ color: T.textPaper, fontFamily: FONT_DISPLAY }} className="mt-1 font-bold">{info.liberada ? "Conta liberada" : info.plano.nome}</p>
+          {info.limite != null ? (
+            <>
+              <div style={{ background: T.paperSoft, border: `1px solid ${T.line}` }} className="h-2 rounded-full overflow-hidden my-2">
+                <div style={{ width: `${Math.min(100, (info.usados / info.limite) * 100)}%`, background: info.excedeu ? T.red : info.perto ? T.goldSoft : T.green }} className="h-full rounded-full" />
+              </div>
+              <p style={{ color: T.muted }} className="text-xs">{info.usados} de {info.limite} clientes</p>
+            </>
+          ) : (
+            <p style={{ color: T.muted }} className="text-xs mt-1">Clientes ilimitados.</p>
+          )}
+          {!info.liberada && (
+            <button onClick={onPlanos} style={{ color: T.goldSoft }} className="mt-2 text-xs font-semibold underline py-2">{info.pagante ? "Mudar de plano" : "Conhecer os planos"}</button>
+          )}
+        </div>
+      )}
+      <div style={velho ? { background: T.amberTint, border: "1px solid #F3D9B1" } : CARD} className="rounded-2xl p-4">
+        <p style={{ color: T.muted }} className="text-[11px] uppercase tracking-wide font-semibold flex items-center gap-1.5"><HardDriveDownload size={13} /> Backup</p>
+        <p style={{ color: T.textPaper, fontFamily: FONT_DISPLAY }} className="mt-1 font-bold">{quando}</p>
+        <p style={{ color: T.muted }} className="text-xs mt-1">Baixe um arquivo com tudo da sua conta e guarde fora do celular.</p>
+        <div className="mt-2 flex flex-wrap items-center gap-x-3">
+          <button onClick={onBackup} disabled={!online || backupBusy} style={{ background: T.gold, color: T.onColor }} className="rounded-full px-4 py-2.5 text-xs font-medium disabled:opacity-50">{backupBusy ? "Gerando…" : "Baixar backup"}</button>
+          <button onClick={onConta} style={{ color: T.goldSoft }} className="text-xs font-semibold underline py-2.5">Restaurar de um backup</button>
         </div>
       </div>
     </div>
@@ -3712,8 +3752,173 @@ function AceitarTermosScreen({ onAccept }) {
 // Tela de login. Não existe cadastro público: as contas são criadas pelo
 // painel /admin. O "esqueci minha senha" só aparece na tela de login do
 // /admin (pra você, dono); quem usa o app pede uma senha nova pra você.
-function AuthScreen({ permitirEsqueci = false, permitirCadastro = false }) {
-  const [mode, setMode] = useState("login"); // login | esqueci | cadastro
+// ---- página pública (antes do login): Entrar, Planos e Sobre ----
+function PlanosPublico({ planos, onComecar, onEntrar }) {
+  const faq = [
+    ["O que conta como cliente?", "Cada pessoa cadastrada na aba Clientes. Os empréstimos e pagamentos dela não contam a mais."],
+    ["E se eu passar do limite do plano?", "Você não perde nada. Continua vendo, baixando e apagando seus dados. Para cadastrar mais clientes, escolha um plano maior."],
+    ["Posso trocar de plano?", "Sim, em Minha conta, quando quiser. O limite novo vale na hora e o valor novo vale a partir da próxima cobrança."],
+    ["Como eu pago?", "Por PIX, boleto ou cartão, na página segura do Asaas. O AGIOPAY não vê nem guarda os dados do seu cartão."],
+    ["Já tenho um backup com muitos clientes.", "Ao restaurar, o AGIOPAY confere o tamanho do arquivo antes de gravar e sugere o plano certo. Nada é gravado até você escolher."],
+  ];
+  return (
+    <div className="max-w-5xl mx-auto px-4 sm:px-6 py-8 sm:py-12">
+      <h1 style={{ fontFamily: FONT_DISPLAY, color: T.textInk, letterSpacing: "-0.02em" }} className="text-2xl sm:text-4xl font-extrabold">Planos simples, pelo número de clientes</h1>
+      <p style={{ color: T.muted }} className="mt-2 text-sm sm:text-base max-w-2xl">Todos os planos têm todos os recursos. Só muda quantos clientes você pode ter cadastrados. Comece grátis e suba de plano quando precisar. Sem fidelidade.</p>
+
+      <div className="mt-7 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        {planos.map((pl) => (
+          <div key={pl.id} style={CARD} className="rounded-2xl p-5 flex flex-col">
+            <p style={{ color: T.textPaper, fontFamily: FONT_DISPLAY }} className="font-bold text-lg">{pl.nome}</p>
+            <p style={{ color: T.textPaper, fontFamily: FONT_DISPLAY }} className="mt-2 text-3xl font-extrabold tabular-nums">
+              {pl.valor > 0 ? fmt(pl.valor) : "R$ 0"}<span style={{ color: T.muted }} className="text-sm font-medium">{pl.valor > 0 ? " /mês" : ""}</span>
+            </p>
+            <p style={{ color: T.goldSoft }} className="mt-1 text-sm font-medium">{rotuloLimite(pl)}</p>
+            <button onClick={onComecar} style={{ background: pl.valor > 0 ? T.paperSoft : T.gold, color: pl.valor > 0 ? T.textPaper : T.onColor, border: `1px solid ${pl.valor > 0 ? T.line : T.gold}` }} className="mt-5 w-full rounded-full py-2.5 text-sm font-medium">
+              {pl.valor > 0 ? "Criar conta e escolher" : "Começar grátis"}
+            </button>
+          </div>
+        ))}
+      </div>
+      <p style={{ color: T.muted }} className="mt-3 text-xs">Para assinar um plano pago você cria a conta grátis primeiro e escolhe o plano dentro do app, na hora que precisar.</p>
+
+      <h2 style={{ fontFamily: FONT_DISPLAY, color: T.textInk }} className="mt-10 text-xl font-bold">Perguntas frequentes</h2>
+      <div className="mt-3 grid gap-3 sm:grid-cols-2">
+        {faq.map(([q, a]) => (
+          <div key={q} style={CARD} className="rounded-2xl p-4">
+            <p style={{ color: T.textPaper }} className="font-semibold text-sm">{q}</p>
+            <p style={{ color: T.muted }} className="mt-1 text-sm">{a}</p>
+          </div>
+        ))}
+      </div>
+      <p style={{ color: T.muted }} className="mt-6 text-sm">Já tem conta? <button onClick={onEntrar} style={{ color: T.goldSoft }} className="underline font-medium py-2">Entrar</button></p>
+    </div>
+  );
+}
+
+function SobrePublico({ onComecar, onPlanos }) {
+  const recursos = [
+    [Sun, "Hoje", "Veja de manhã quem você precisa cobrar hoje e quem já está atrasado."],
+    [Users, "Clientes e empréstimos", "Telefone, garantia e observações. CPF e endereço são opcionais."],
+    [CalendarClock, "Vários jeitos de cobrar", "Pagamento único, juros por dia, parcelado mensal e pagamento diário com valor fixo."],
+    [CheckCheck, "Baixas e estornos", "Pagamento parcial vale: o que faltou continua na conta. Se errar, cancele a baixa e o motivo fica registrado."],
+    [Wallet, "Caixa e Resumo", "Quanto entrou, quanto falta entrar e como sua carteira evolui mês a mês."],
+    [WifiOff, "Funciona na rua", "Dê baixa mesmo sem internet. Quando o sinal voltar, o AGIOPAY envia tudo."],
+    [FileDown, "Relatórios", "Dossiê do cliente e relatório em PDF, e planilha (CSV) de tudo."],
+    [HardDriveDownload, "Backup seu", "Baixe tudo num arquivo e restaure quando quiser."],
+  ];
+  const passos = [
+    ["1", "Crie sua conta grátis", "Só nome, email e senha. Sem cartão."],
+    ["2", "Cadastre clientes e empréstimos", "Um a um, ou importe uma planilha ou um backup que você já tenha."],
+    ["3", "Abra a aba Hoje", "Ela mostra quem cobrar. Dê baixa em um toque quando receber."],
+  ];
+  const seguranca = [
+    "Cada conta só enxerga os próprios dados. A separação é feita no banco de dados, não só na tela.",
+    "A conexão é protegida (HTTPS) e o acesso é por email e senha, que você troca quando quiser.",
+    "O pagamento é feito no Asaas. O AGIOPAY não vê nem guarda os dados do seu cartão.",
+    "Seus dados são seus: baixe tudo num backup, em planilha ou em PDF, quando quiser.",
+    "Se o pagamento atrasar, nada é apagado. Você continua vendo e baixando os seus dados.",
+    "Antes de restaurar um backup ou importar uma planilha, o app confere se cabe no seu plano e avisa antes de gravar.",
+  ];
+  return (
+    <div className="max-w-5xl mx-auto px-4 sm:px-6 py-8 sm:py-12">
+      <h1 style={{ fontFamily: FONT_DISPLAY, color: T.textInk, letterSpacing: "-0.02em" }} className="text-3xl sm:text-5xl font-extrabold leading-tight">
+        Seu livro-caixa de empréstimos,<br /><span style={{ color: T.goldSoft }}>sem caderno.</span>
+      </h1>
+      <p style={{ color: T.muted }} className="mt-3 text-sm sm:text-base max-w-2xl">O AGIOPAY organiza seus clientes, parcelas, juros e pagamentos. Você sabe quem cobrar hoje, quanto falta entrar e o que está atrasado, no celular ou no computador.</p>
+      <div className="mt-5 flex flex-wrap gap-3">
+        <button onClick={onComecar} style={{ background: T.gold, color: T.onColor }} className="rounded-full px-6 py-3 text-sm font-semibold">Criar conta grátis</button>
+        <button onClick={onPlanos} style={{ ...CARD, color: T.textPaper }} className="rounded-full px-6 py-3 text-sm font-medium">Ver planos</button>
+      </div>
+
+      <h2 style={{ fontFamily: FONT_DISPLAY, color: T.textInk }} className="mt-10 text-xl font-bold">O que você faz no AGIOPAY</h2>
+      <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        {recursos.map(([Icon, titulo, texto]) => (
+          <div key={titulo} style={CARD} className="rounded-2xl p-4">
+            <span style={{ background: T.goldTint, color: T.goldSoft }} className="w-9 h-9 rounded-xl flex items-center justify-center"><Icon size={18} /></span>
+            <p style={{ color: T.textPaper }} className="mt-3 font-semibold text-sm">{titulo}</p>
+            <p style={{ color: T.muted }} className="mt-1 text-sm">{texto}</p>
+          </div>
+        ))}
+      </div>
+
+      <h2 style={{ fontFamily: FONT_DISPLAY, color: T.textInk }} className="mt-10 text-xl font-bold">Como começar</h2>
+      <div className="mt-3 grid gap-3 sm:grid-cols-3">
+        {passos.map(([n, titulo, texto]) => (
+          <div key={n} style={CARD} className="rounded-2xl p-4 flex gap-3">
+            <span style={{ background: T.gold, color: T.onColor }} className="w-8 h-8 rounded-full flex items-center justify-center text-sm font-bold shrink-0">{n}</span>
+            <div><p style={{ color: T.textPaper }} className="font-semibold text-sm">{titulo}</p><p style={{ color: T.muted }} className="mt-0.5 text-sm">{texto}</p></div>
+          </div>
+        ))}
+      </div>
+
+      <h2 style={{ fontFamily: FONT_DISPLAY, color: T.textInk }} className="mt-10 text-xl font-bold flex items-center gap-2"><ShieldCheck size={20} style={{ color: T.goldSoft }} /> Segurança e controle são seus</h2>
+      <ul style={CARD} className="mt-3 rounded-2xl p-4 sm:p-5 grid gap-3">
+        {seguranca.map((t) => (
+          <li key={t} className="flex gap-2.5 text-sm" style={{ color: T.textPaper }}>
+            <Check size={16} style={{ color: T.green }} className="mt-0.5 shrink-0" /> <span>{t}</span>
+          </li>
+        ))}
+      </ul>
+
+      <div style={{ background: T.goldTint, border: `1px solid ${T.line}` }} className="mt-10 rounded-2xl p-5 sm:p-6 flex flex-wrap items-center justify-between gap-3">
+        <p style={{ color: T.textPaper, fontFamily: FONT_DISPLAY }} className="font-bold text-lg">Grátis até 10 clientes. Sem cartão.</p>
+        <button onClick={onComecar} style={{ background: T.gold, color: T.onColor }} className="rounded-full px-6 py-3 text-sm font-semibold">Criar conta grátis</button>
+      </div>
+    </div>
+  );
+}
+
+function Publico() {
+  const abas = [["entrar", "Entrar"], ["planos", "Planos"], ["sobre", "Sobre"]];
+  const inicial = (() => { try { const h = window.location.hash.replace("#", ""); return abas.some(([k]) => k === h) ? h : "entrar"; } catch { return "entrar"; } })();
+  const [aba, setAba] = useState(inicial);
+  const [modoEntrar, setModoEntrar] = useState("login");
+  const [planos, setPlanos] = useState(PLANOS_PADRAO);
+  useEffect(() => {
+    fetch("/api/planos")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => { if (Array.isArray(j?.planos) && j.planos.length) setPlanos(j.planos); })
+      .catch(() => {});
+  }, []);
+  // abrir um link com #planos ou #sobre com a página já aberta também troca a aba
+  useEffect(() => {
+    const aoMudar = () => {
+      const h = window.location.hash.replace("#", "");
+      if (h === "planos" || h === "sobre") setAba(h);
+    };
+    window.addEventListener("hashchange", aoMudar);
+    return () => window.removeEventListener("hashchange", aoMudar);
+  }, []);
+  const ir = (k, modo = "login") => {
+    setModoEntrar(modo);
+    setAba(k);
+    try { window.history.replaceState(null, "", k === "entrar" ? window.location.pathname + window.location.search : `#${k}`); } catch { /* sem histórico: tudo bem */ }
+    window.scrollTo?.(0, 0);
+  };
+  return (
+    <div style={{ background: T.ink, fontFamily: "'Inter', system-ui, sans-serif" }} className="min-h-[100dvh] w-full flex flex-col">
+      <header style={{ background: T.paper, borderBottom: `1px solid ${T.line}`, paddingTop: "env(safe-area-inset-top)" }} className="sticky top-0 z-40">
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+          <Logo />
+          <nav aria-label="Páginas" className="w-full sm:w-auto grid grid-cols-3 sm:flex gap-1 rounded-full p-1" style={{ background: T.paperSoft, border: `1px solid ${T.line}` }}>
+            {abas.map(([k, nome]) => (
+              <button key={k} onClick={() => ir(k)} aria-current={aba === k ? "page" : undefined} style={{ background: aba === k ? T.gold : "transparent", color: aba === k ? T.onColor : T.textPaper }} className="rounded-full px-4 min-h-[40px] text-sm font-medium">
+                {nome}
+              </button>
+            ))}
+          </nav>
+        </div>
+      </header>
+      {aba === "entrar" && <AuthScreen key={modoEntrar} embutido permitirEsqueci permitirCadastro modoInicial={modoEntrar} />}
+      {aba === "planos" && <PlanosPublico planos={planos} onComecar={() => ir("entrar", "cadastro")} onEntrar={() => ir("entrar")} />}
+      {aba === "sobre" && <SobrePublico onComecar={() => ir("entrar", "cadastro")} onPlanos={() => ir("planos")} />}
+    </div>
+  );
+}
+
+function AuthScreen({ permitirEsqueci = false, permitirCadastro = false, embutido = false, modoInicial = "login" }) {
+  const [mode, setMode] = useState(modoInicial); // login | esqueci | cadastro
   const [nome, setNome] = useState("");
   const [aceitou, setAceitou] = useState(false);
   const [email, setEmail] = useState("");
@@ -3769,10 +3974,10 @@ function AuthScreen({ permitirEsqueci = false, permitirCadastro = false }) {
   };
 
   return (
-    <div style={{ background: T.ink, fontFamily: "'Inter', system-ui, sans-serif" }} className="min-h-[100dvh] w-full lg:grid lg:grid-cols-2">
+    <div style={{ background: T.ink, fontFamily: "'Inter', system-ui, sans-serif" }} className={`${embutido ? "flex-1" : "min-h-[100dvh]"} w-full lg:grid lg:grid-cols-2`}>
       {/* painel da marca (desktop) */}
       <div style={{ background: `radial-gradient(circle at 20% 10%, #134E48 0%, ${T.nav} 55%)` }} className="hidden lg:flex flex-col justify-between p-12 xl:p-16">
-        <Logo escuro grande />
+        {embutido ? <span /> : <Logo escuro grande />}
         <div className="max-w-md">
           <h2 style={{ fontFamily: FONT_DISPLAY, color: T.navText, letterSpacing: "-0.02em" }} className="text-4xl xl:text-5xl font-extrabold leading-tight">
             Seu livro-caixa,<br /><span style={{ color: T.navAccent }}>sem caderno.</span>
@@ -3793,8 +3998,8 @@ function AuthScreen({ permitirEsqueci = false, permitirCadastro = false }) {
         <p style={{ color: T.navMuted }} className="text-xs">© {new Date().getFullYear()} AGIOPAY</p>
       </div>
 
-      <div className="min-h-[100dvh] flex flex-col items-center justify-center px-4 py-10">
-      <div className="lg:hidden mb-7"><Logo grande /></div>
+      <div className={`${embutido ? "py-8" : "min-h-[100dvh] py-10"} flex flex-col items-center justify-center px-4`}>
+      {!embutido && <div className="lg:hidden mb-7"><Logo grande /></div>}
       <div style={CARD} className="w-full max-w-sm rounded-3xl p-7 sm:p-8">
         <h1 style={{ fontFamily: FONT_DISPLAY, color: T.textPaper, letterSpacing: "-0.02em" }} className="text-2xl font-bold">
           {mode === "login" ? "Entrar" : mode === "cadastro" ? "Criar conta" : "Recuperar senha"}
@@ -3949,15 +4154,6 @@ function AccountModal({ user, nomeUsuario, online, backupBusy, ultimoBackup, onB
         <p style={{ color: T.muted }} className="text-xs uppercase tracking-wide mb-1">Email</p>
         <p style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-sm mb-5">{user.email}</p>
 
-        <Field label="Nome de usuário">
-          <input style={inputStyle} className="w-full rounded-lg px-3 py-2.5 text-sm outline-none" value={nome} onChange={(e) => setNome(e.target.value)} />
-        </Field>
-        {errNome && <p style={{ color: T.red }} className="text-xs mb-2">{errNome}</p>}
-        {msgNome && <p style={{ color: T.green }} className="text-xs mb-2">{msgNome}</p>}
-        <div className="mb-6">
-          <SubmitButton valid={nomeValido} busy={busyNome} label="Salvar nome" busyLabel="Salvando…" missing="nome" onClick={salvarNome} />
-        </div>
-
         {planoInfo?.conhecida && (
           <div style={{ borderTop: `1px solid ${T.line}` }} className="pt-5 mb-6">
             <p style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-medium mb-1">Meu plano</p>
@@ -3986,13 +4182,6 @@ function AccountModal({ user, nomeUsuario, online, backupBusy, ultimoBackup, onB
         )}
 
         {planoInfo?.liberada && <DiagnosticoCobranca />}
-
-        <div style={{ borderTop: `1px solid ${T.line}` }} className="pt-5 mb-6">
-          <p style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-medium mb-1">Tabela de cobrança</p>
-          <p style={{ color: T.muted }} className="text-xs mb-3">Monte uma tabela de valor × vezes × parcela para mostrar ao cliente. Dá para baixar como imagem ou copiar o texto.</p>
-          <button onClick={() => setShowTabela(true)} style={{ background: T.green, color: T.onColor }} className="rounded-full px-4 py-2.5 text-xs font-medium">Abrir tabela</button>
-          {showTabela && <TabelaCobranca onClose={() => setShowTabela(false)} />}
-        </div>
 
         <div style={{ borderTop: `1px solid ${T.line}` }} className="pt-5 mb-6">
           <p style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-medium mb-1 flex items-center gap-2"><HardDriveDownload size={16} /> Backup</p>
@@ -4031,6 +4220,25 @@ function AccountModal({ user, nomeUsuario, online, backupBusy, ultimoBackup, onB
             onConfirm={async () => { const f = arquivoRestaurar; setArquivoRestaurar(null); setMsgBackup(await onRestaurarBackup(f)); }}
           />
         )}
+
+        <div style={{ borderTop: `1px solid ${T.line}` }} className="pt-5 mb-6">
+          <p style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-medium mb-1">Tabela de cobrança</p>
+          <p style={{ color: T.muted }} className="text-xs mb-3">Monte uma tabela de valor × vezes × parcela para mostrar ao cliente. Dá para baixar como imagem ou copiar o texto.</p>
+          <button onClick={() => setShowTabela(true)} style={{ background: T.green, color: T.onColor }} className="rounded-full px-4 py-2.5 text-xs font-medium">Abrir tabela</button>
+          {showTabela && <TabelaCobranca onClose={() => setShowTabela(false)} />}
+        </div>
+
+        <div style={{ borderTop: `1px solid ${T.line}` }} className="pt-5 mb-6">
+          <p style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-medium mb-3">Seu nome</p>
+        <Field label="Nome de usuário">
+          <input style={inputStyle} className="w-full rounded-lg px-3 py-2.5 text-sm outline-none" value={nome} onChange={(e) => setNome(e.target.value)} />
+        </Field>
+        {errNome && <p style={{ color: T.red }} className="text-xs mb-2">{errNome}</p>}
+        {msgNome && <p style={{ color: T.green }} className="text-xs mb-2">{msgNome}</p>}
+        <div className="mb-6">
+          <SubmitButton valid={nomeValido} busy={busyNome} label="Salvar nome" busyLabel="Salvando…" missing="nome" onClick={salvarNome} />
+        </div>
+        </div>
 
         <div style={{ borderTop: `1px solid ${T.line}` }} className="pt-5">
             <p style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-medium mb-3">Trocar senha</p>
