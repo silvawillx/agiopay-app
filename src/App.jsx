@@ -4022,16 +4022,18 @@ function AceitarTermosScreen({ onAccept }) {
           Antes de continuar
         </h1>
         <p style={{ color: T.muted }} className="text-sm text-center mb-5">
-          Pra usar o AGIOPAY, você precisa ler e aceitar os Termos de Uso.
+          Pra usar o AGIOPAY, você precisa ler e aceitar os Termos de Uso e a Política de Privacidade.
         </p>
 
         <pre style={{ color: T.textPaper, fontFamily: "'Inter', system-ui, sans-serif", whiteSpace: "pre-wrap", background: T.paperSoft, border: `1px solid ${T.line}` }} className="text-sm leading-relaxed rounded-xl p-4 mb-5">
           {TERMOS_TEXTO}
+
+{POLITICA_TEXTO}
         </pre>
 
         <label className="flex items-start gap-2 mb-5 select-none cursor-pointer">
           <input type="checkbox" checked={aceitou} onChange={(e) => setAceitou(e.target.checked)} className="mt-0.5" />
-          <span style={{ color: T.textPaper }} className="text-sm">Li e aceito os Termos de Uso do AGIOPAY</span>
+          <span style={{ color: T.textPaper }} className="text-sm">Li e aceito os Termos de Uso e a Política de Privacidade do AGIOPAY</span>
         </label>
 
         <button disabled={!aceitou || busy} onClick={confirmar} style={{ background: aceitou ? T.gold : T.line, color: aceitou ? T.onColor : T.muted }} className="w-full rounded-full py-3 text-sm font-medium disabled:opacity-60">
@@ -4169,7 +4171,9 @@ function Publico() {
   const [aba, setAba] = useState(inicial);
   const [modoEntrar, setModoEntrar] = useState("login");
   const [planos, setPlanos] = useState(PLANOS_PADRAO);
-  const [legal, setLegal] = useState(null); // null | "termos" | "politica"
+  // links diretos: /#termos e /#privacidade abrem os textos (úteis para citar em outros serviços)
+  const legalDoEndereco = () => { try { const h = window.location.hash.replace("#", ""); return h === "termos" ? "termos" : h === "privacidade" ? "politica" : null; } catch { return null; } };
+  const [legal, setLegal] = useState(legalDoEndereco); // null | "termos" | "politica"
   useEffect(() => {
     fetch("/api/planos")
       .then((r) => (r.ok ? r.json() : null))
@@ -4181,6 +4185,8 @@ function Publico() {
     const aoMudar = () => {
       const h = window.location.hash.replace("#", "");
       if (h === "planos" || h === "sobre") setAba(h);
+      const l = legalDoEndereco();
+      if (l) setLegal(l);
     };
     window.addEventListener("hashchange", aoMudar);
     return () => window.removeEventListener("hashchange", aoMudar);
