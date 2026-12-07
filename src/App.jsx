@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useMemo, useRef } from "react";
+import React, { useState, useEffect, useCallback, useMemo, useRef, useId } from "react";
 import {
   Plus, X, TrendingUp, TrendingDown, Users, Wallet, Search, ChevronRight,
   Trash2, Check, Pencil, AlertTriangle, LogOut, Eye, EyeOff, FileDown, Sheet,
@@ -62,14 +62,17 @@ const NAV = [
 
 function Logo({ escuro = false, grande = false }) {
   const s = grande ? 44 : 34;
+  const gid = useId(); // cada logo na tela precisa do seu próprio id de gradiente
   return (
     <div className="flex items-center gap-2.5">
-      <span
-        style={{ width: s, height: s, background: `linear-gradient(135deg, #14B8A6, ${T.gold})`, color: T.onColor, fontFamily: FONT_DISPLAY, boxShadow: "0 4px 12px rgba(15,118,110,0.25)" }}
-        className={`flex items-center justify-center rounded-xl font-extrabold ${grande ? "text-xl" : "text-base"}`}
-      >
-        A
-      </span>
+      <svg width={s} height={s} viewBox="0 0 512 512" role="img" aria-label="AGIOPAY" style={{ filter: "drop-shadow(0 4px 8px rgba(15,118,110,0.25))" }} className="shrink-0">
+        <defs>
+          <linearGradient id={gid} x1="0" y1="0" x2="1" y2="1"><stop offset="0" stopColor="#14B8A6" /><stop offset="1" stopColor="#0F766E" /></linearGradient>
+        </defs>
+        <rect width="512" height="512" rx="116" fill={`url(#${gid})`} />
+        <path d="M130 394 L256 124 L382 394" fill="none" stroke="#FFFFFF" strokeWidth="66" strokeLinecap="round" strokeLinejoin="round" />
+        <circle cx="256" cy="336" r="35" fill="#FFFFFF" />
+      </svg>
       <span style={{ fontFamily: FONT_DISPLAY, color: escuro ? T.navText : T.textInk, letterSpacing: "-0.02em" }} className={`font-extrabold ${grande ? "text-2xl" : "text-lg"}`}>
         AGIO<span style={{ color: escuro ? T.navAccent : T.gold }}>PAY</span>
       </span>
