@@ -35,6 +35,12 @@ export function criarAsaas({ apiKey, ambiente = "sandbox", fetchImpl = globalThi
     obterAssinatura: (id) => chamar("GET", `/subscriptions/${encodeURIComponent(id)}`),
     // encerra a assinatura: não gera mais cobranças
     cancelarAssinatura: (id) => chamar("DELETE", `/subscriptions/${encodeURIComponent(id)}`),
+    // devolve o valor de uma cobrança já paga (cartão ou PIX)
+    estornarCobranca: (id) => chamar("POST", `/payments/${encodeURIComponent(id)}/refund`, {}),
+    // QR Code do PIX de uma cobrança: { encodedImage, payload, expirationDate }
+    qrCodePix: (id) => chamar("GET", `/payments/${encodeURIComponent(id)}/pixQrCode`),
+    // remove o cadastro da pessoa no Asaas
+    excluirCliente: (id) => chamar("DELETE", `/customers/${encodeURIComponent(id)}`),
     cobrancasDaAssinatura: (id) => chamar("GET", `/subscriptions/${encodeURIComponent(id)}/payments`),
   };
 }

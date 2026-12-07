@@ -870,11 +870,20 @@ function AppInner() {
   const [showPlanos, setShowPlanos] = useState(null); // null | { motivo }
   const [consulta, setConsulta] = useState(false); // acima do limite: só consulta
   const [pedirDoc, setPedirDoc] = useState(null); // null | { plano }
+  const [formaPag, setFormaPag] = useState("PIX"); // PIX | CREDIT_CARD | BOLETO
+  const [pixPagamento, setPixPagamento] = useState(null); // null | { pix, url, plano }
+  const [confirmando, setConfirmando] = useState(false); // voltou do pagamento: conferindo
   const executarAssinatura = async (cpfCnpj, plano) => {
     setAssinando(true);
     setErroAssinatura("");
     try {
-      const j = await iniciarAssinatura(cpfCnpj, plano);
+      const j = await iniciarAssinatura(cpfCnpj, plano, formaPag);
+      if (j.pix) {
+        // a assinatura acabou de ser criada: relê para o app já saber o número dela e conferir o pagamento sozinho
+        await carregarAssinatura();
+        setShowPlanos(null);
+        setPixPagamento({ pix: j.pix, url: j.url, plano });
+      }
       if (j.trocouPlano) {
         setShowPlanos(null);
         setMsgPagamento("Plano alterado! O novo valor vale a partir da próxima cobrança.");
@@ -902,21 +911,88 @@ function AppInner() {
     if (assinatura?.asaas_customer_id) executarAssinatura("", plano);
     else setPedirDoc({ plano });
   };
+  // voltou da página de pagamento do Asaas (?pagamento=ok): confirma sozinho, sem precisar de botão
+  useEffect(() => {
+    if (!userId) return;
+    try {
+      const q = new URLSearchParams(window.location.search);
+      if (q.get("pagamento") === "ok") {
+        q.delete("pagamento");
+        window.history.replaceState(null, "", window.location.pathname + (q.toString() ? `?${q}` : "") + window.location.hash);
+        setConfirmando(true);
+      }
+    } catch { /* sem histórico: tudo bem */ }
+  }, [userId]);
+  useEffect(() => {
+    if (!confirmando && !pixPagamento) return undefined;
+    let n = 0;
+    const id = setInterval(async () => {
+      n += 1;
+      await atualizarAssinatura();
+      if (n >= 20) {
+        clearInterval(id);
+        if (confirmando) {
+          setConfirmando(false);
+          setMsgPagamento("Ainda não recebemos a confirmação do pagamento. PIX e cartão costumam confirmar em segundos; boleto pode levar até 1 dia útil. Você pode tocar em “Já paguei, atualizar” depois.");
+        }
+      }
+    }, 3500);
+    return () => clearInterval(id);
+  }, [confirmando, pixPagamento, atualizarAssinatura]);
+  // pagou: fecha o PIX e avisa
+  const eraPagante = useRef(false);
+  useEffect(() => {
+    if (infoPlano.pagante && !eraPagante.current && (confirmando || pixPagamento)) {
+      setConfirmando(false);
+      setPixPagamento(null);
+      setMsgPagamento("Pagamento confirmado! Seu plano está ativo. Obrigado!");
+      setTimeout(() => setMsgPagamento(""), 10000);
+    }
+    eraPagante.current = infoPlano.pagante;
+  }, [infoPlano.pagante, confirmando, pixPagamento]);
+  // escolheu um plano e ainda não pagou (ou o pagamento atrasou): fica um aviso à vista, sem esconder nada
+  const pagamentoPendente = !!assinatura?.plano && !!assinatura?.asaas_subscription_id && (assinatura.status === "gratis" || assinatura.status === "atrasada");
   const modaisPlano = (
     <>
-      {showPlanos && <EscolherPlano planos={planos} info={infoPlano} motivo={showPlanos.motivo} sugestao={showPlanos.sugestao} busy={assinando} erro={erroAssinatura} onEscolher={escolherPlano} onClose={() => { restauracaoPendente.current = null; setShowPlanos(null); }} />}
+      {pixPagamento && <PixModal info={pixPagamento} planos={planos} onClose={() => setPixPagamento(null)} />}
+      {showPlanos && <EscolherPlano planos={planos} info={infoPlano} forma={formaPag} onForma={setFormaPag} motivo={showPlanos.motivo} sugestao={showPlanos.sugestao} busy={assinando} erro={erroAssinatura} onEscolher={escolherPlano} onClose={() => { restauracaoPendente.current = null; setShowPlanos(null); }} />}
       {pedirDoc && <PedirDocumento busy={assinando} onCancelar={() => setPedirDoc(null)} onConfirmar={(d) => { const pl = pedirDoc.plano; setPedirDoc(null); executarAssinatura(d, pl); }} />}
     </>
   );
-  const cancelarPlano = async () => {
+  // só consulta: dá para pedir reembolso? até quando o plano vale?
+  const previaCancelamento = async () => {
     try {
-      const j = await cancelarAssinaturaServidor();
+      return { dados: await cancelarAssinaturaServidor("previa") };
+    } catch (e) {
+      return { erro: e.amigavel ? e.message : "Não deu para consultar agora. Tente de novo." };
+    }
+  };
+  const cancelarPlano = async (modo) => {
+    try {
+      const j = await cancelarAssinaturaServidor(modo);
       await carregarAssinatura();
+      if (j.reembolsado) return { ok: `Assinatura cancelada e reembolso de ${fmt(j.valor)} pedido ao Asaas. O valor volta para a forma de pagamento que você usou (PIX costuma ser rápido; cartão depende do banco). Você voltou ao plano Grátis.` };
+      if (j.reembolsoFalhou) return { erro: `A assinatura foi cancelada e você continua com o plano até ${j.validoAte ? dataBR(j.validoAte) : "o fim do período"}, mas não conseguimos fazer o reembolso automático agora. Seu pedido ficou registrado para o AGIOPAY resolver.` };
       return { ok: j.validoAte ? `Assinatura cancelada. Você continua com o plano até ${dataBR(j.validoAte)} e não será mais cobrado.` : "Assinatura cancelada. Você não será mais cobrado e voltou ao plano Grátis." };
     } catch (e) {
       // eslint-disable-next-line no-console
       console.error("AGIOPAY — erro ao cancelar a assinatura:", e);
       return { erro: e.amigavel ? e.message : "Não deu para cancelar agora. Nada foi alterado. Tente de novo." };
+    }
+  };
+  // exclui a conta e todos os dados (a pessoa já digitou EXCLUIR)
+  const excluirContaApp = async () => {
+    try {
+      const { data } = await supabase.auth.getSession();
+      const r = await fetch("/api/excluir-conta", { method: "POST", headers: { Authorization: `Bearer ${data.session?.access_token || ""}`, "Content-Type": "application/json" }, body: JSON.stringify({ confirmar: "EXCLUIR" }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) return { erro: j.erro || "Não deu para excluir agora. Seus dados continuam como estavam." };
+      try { sessionStorage.setItem("agiopay_conta_excluida", "1"); } catch { /* sem armazenamento: só não mostra o aviso */ }
+      await supabase.auth.signOut();
+      window.location.replace(window.location.pathname);
+      return { ok: true };
+    } catch {
+      return { erro: "Sem conexão. Seus dados continuam como estavam. Tente de novo." };
     }
   };
   // backup ou planilha que não cabe no plano: abre a escolha de plano já com a sugestão
@@ -1939,6 +2015,16 @@ function AppInner() {
 
         <main className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 pt-5 sm:pt-6 lg:pt-8 pb-28 lg:pb-12">
         {msgPagamento && <div style={{ background: T.goldTint, color: T.textPaper, border: "1px solid #BFE3DE" }} className="rounded-xl px-4 py-3 text-sm mb-4">{msgPagamento}</div>}
+        {confirmando && <div style={{ background: T.goldTint, color: T.textPaper, border: "1px solid #BFE3DE" }} className="rounded-xl px-4 py-3 text-sm mb-4">Confirmando o seu pagamento… isso leva alguns segundos.</div>}
+        {pagamentoPendente && !confirmando && (
+          <div style={{ background: T.amberTint, color: T.textPaper, border: "1px solid #F3D9B1" }} className="rounded-xl px-4 py-3 text-sm mb-4 flex flex-wrap items-center justify-between gap-2">
+            <span>{assinatura.status === "atrasada" ? "Pagamento em atraso" : "Falta pagar"} do plano <b>{(planos.find((x) => x.id === assinatura.plano) || {}).nome || assinatura.plano}</b>.</span>
+            <span className="flex flex-wrap items-center gap-x-3">
+              <button onClick={() => executarAssinatura("", assinatura.plano)} disabled={assinando} style={{ background: T.gold, color: T.onColor }} className="rounded-full px-4 py-2.5 text-xs font-medium disabled:opacity-50">{assinando ? "Aguarde…" : "Pagar agora"}</button>
+              <button onClick={atualizarAssinatura} style={{ color: T.goldSoft }} className="text-xs font-semibold underline py-2.5">Já paguei, atualizar</button>
+            </span>
+          </div>
+        )}
         <AvisoPlano info={infoPlano} onVerPlanos={() => setShowPlanos({})} />
         {erroAssinatura && <p style={{ color: T.red }} className="text-xs mb-3">{erroAssinatura}</p>}
         <StatusConexao online={online} pendentes={fila.length} sincronizando={sincronizando} copiaDe={copiaDe} onEnviar={async () => { if (await sincronizar()) loadClients(); }} />
@@ -2126,6 +2212,8 @@ function AppInner() {
           onVerPlanos={() => { setShowAccount(false); setShowPlanos({}); }}
           onAtualizarPlano={atualizarAssinatura}
           onCancelarPlano={cancelarPlano}
+          onPreviaCancelar={previaCancelamento}
+          onExcluirConta={excluirContaApp}
         />
       )}
 
@@ -2382,11 +2470,12 @@ function avaliarPlano(a, planos, usados) {
 const dataBR = (iso) => new Date(iso).toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo" });
 
 // pede ao servidor para encerrar a assinatura no Asaas (o plano vale até o fim do período já pago)
-async function cancelarAssinaturaServidor() {
+// modo: "previa" (só consulta se dá para pedir reembolso) | "fim_do_periodo" | "reembolsar"
+async function cancelarAssinaturaServidor(modo = "fim_do_periodo") {
   const { data } = await supabase.auth.getSession();
   const token = data.session?.access_token;
   if (!token) throw new Error("sem sessão");
-  const r = await fetch("/api/cancelar-assinatura", { method: "POST", headers: { Authorization: `Bearer ${token}` } });
+  const r = await fetch("/api/cancelar-assinatura", { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ modo }) });
   const j = await r.json().catch(() => ({}));
   if (!r.ok) {
     const e = new Error(j.erro || "não deu para cancelar");
@@ -2397,18 +2486,18 @@ async function cancelarAssinaturaServidor() {
 }
 
 // pede ao servidor o link de pagamento do plano e leva o usuário até ele
-async function iniciarAssinatura(cpfCnpj = "", plano) {
+async function iniciarAssinatura(cpfCnpj = "", plano, formaPagamento) {
   const { data } = await supabase.auth.getSession();
   const token = data.session?.access_token;
   if (!token) throw new Error("sem sessão");
-  const r = await fetch("/api/assinar", { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ cpfCnpj, plano }) });
+  const r = await fetch("/api/assinar", { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ cpfCnpj, plano, formaPagamento }) });
   const j = await r.json().catch(() => ({}));
   if (!r.ok || (!j.url && !j.trocouPlano)) {
     const e = new Error(j.erro || "pagamento indisponível");
     e.amigavel = !!j.erro; // mensagem escrita pelo nosso servidor: pode mostrar pro usuário
     throw e;
   }
-  if (j.url) window.location.href = j.url;
+  if (j.url && !j.pix) window.location.href = j.url; // PIX com QR: o app mostra o QR, sem sair do site
   return j;
 }
 
@@ -2561,7 +2650,43 @@ function AvisoPlano({ info, onVerPlanos }) {
   );
 }
 
-function EscolherPlano({ planos, info, onEscolher, onClose, busy, erro, motivo, sugestao }) {
+// pagamento por PIX sem sair do app: QR Code, copia-e-cola e confirmação automática
+function PixModal({ info, planos, onClose }) {
+  const [copiado, setCopiado] = useState(false);
+  const pl = planos.find((x) => x.id === info.plano);
+  const copiar = async () => {
+    try {
+      await navigator.clipboard.writeText(info.pix.copiaECola);
+      setCopiado(true);
+      setTimeout(() => setCopiado(false), 3000);
+    } catch {
+      /* sem permissão para copiar: a pessoa seleciona o texto */
+    }
+  };
+  return (
+    <div className="fixed inset-0 z-[65] flex items-end sm:items-center justify-center">
+      <div onClick={onClose} className="absolute inset-0" style={{ background: "rgba(0,0,0,0.55)" }} />
+      <div style={{ background: T.paper }} className="relative w-full sm:max-w-sm rounded-t-3xl sm:rounded-3xl p-5 max-h-[92dvh] overflow-y-auto">
+        <div className="flex items-center justify-between mb-1">
+          <h2 style={{ color: T.textPaper, fontFamily: "'Fraunces', serif" }} className="text-xl font-semibold">Pague com PIX</h2>
+          <button onClick={onClose} aria-label="Fechar" className="p-2 -m-2"><X size={20} style={{ color: T.muted }} /></button>
+        </div>
+        <p style={{ color: T.muted }} className="text-xs mb-3">Plano {pl?.nome || ""}{pl ? ` · ${fmt(pl.valor)}/mês` : ""}. Abra o app do seu banco, escolha PIX e leia o QR Code ou use o copia-e-cola.</p>
+        {info.pix.imagem && <img src={`data:image/png;base64,${info.pix.imagem}`} alt="QR Code do PIX" className="mx-auto w-52 h-52 rounded-xl" style={{ border: `1px solid ${T.line}` }} />}
+        <label style={{ color: T.muted }} className="block text-[11px] uppercase tracking-wide mt-3 mb-1">PIX copia e cola</label>
+        <div className="flex gap-2">
+          <input readOnly value={info.pix.copiaECola} onFocus={(e) => e.target.select()} style={inputStyle} className="min-w-0 flex-1 rounded-lg px-3 py-2.5 text-xs outline-none" />
+          <button onClick={copiar} style={{ background: T.gold, color: T.onColor }} className="rounded-lg px-4 text-xs font-medium shrink-0">{copiado ? "Copiado!" : "Copiar"}</button>
+        </div>
+        <p style={{ color: T.goldSoft }} className="text-xs mt-3 flex items-center gap-1.5"><RefreshCw size={12} className="animate-spin" /> Aguardando o pagamento… confirmamos sozinho, é só pagar.</p>
+        {info.pix.expiraEm && <p style={{ color: T.muted }} className="text-[11px] mt-1">Este PIX vale até {String(info.pix.expiraEm).slice(0, 10).split("-").reverse().join("/")}.</p>}
+        {info.url && <a href={info.url} target="_blank" rel="noreferrer" style={{ color: T.muted }} className="block text-[11px] underline mt-3 py-1">Prefere pagar pela página do Asaas?</a>}
+      </div>
+    </div>
+  );
+}
+
+function EscolherPlano({ planos, info, onEscolher, onClose, busy, erro, motivo, sugestao, forma = "PIX", onForma }) {
   // quantos clientes o plano precisa comportar: os de hoje, ou os de hoje + os do arquivo
   const precisa = sugestao ? sugestao.total : info.usados;
   const cabe = (p) => p.limite == null || precisa <= p.limite;
@@ -2611,8 +2736,19 @@ function EscolherPlano({ planos, info, onEscolher, onClose, busy, erro, motivo, 
             );
           })}
         </div>
+        {!info.pagante && onForma && (
+          <div className="mt-4">
+            <p style={{ color: T.textPaper }} className="text-xs font-semibold mb-1.5">Como você quer pagar?</p>
+            <div className="grid grid-cols-3 gap-1 rounded-full p-1" style={{ background: T.paperSoft, border: `1px solid ${T.line}` }} role="radiogroup" aria-label="Forma de pagamento">
+              {[["PIX", "PIX"], ["CREDIT_CARD", "Cartão"], ["BOLETO", "Boleto"]].map(([k, nome]) => (
+                <button key={k} role="radio" aria-checked={forma === k} onClick={() => onForma(k)} style={{ background: forma === k ? T.gold : "transparent", color: forma === k ? T.onColor : T.textPaper }} className="rounded-full min-h-[40px] text-sm font-medium">{nome}</button>
+              ))}
+            </div>
+            <p style={{ color: T.muted }} className="text-[11px] mt-1.5">{forma === "CREDIT_CARD" ? "O cartão renova sozinho todo mês." : "Com PIX ou boleto você paga todo mês: o Asaas avisa por email quando chegar a hora."}</p>
+          </div>
+        )}
         {erro && <p style={{ color: T.red }} className="text-xs mt-3">{erro}</p>}
-        <p style={{ color: T.muted }} className="text-[11px] mt-3">Você escolhe PIX, boleto ou cartão na próxima tela, direto no Asaas.</p>
+        <p style={{ color: T.muted }} className="text-[11px] mt-3">{forma === "PIX" && !info.pagante ? "O QR Code do PIX aparece aqui mesmo. " : "Você paga na página segura do Asaas e volta para cá. "}Cancele quando quiser; até 7 dias depois do primeiro pagamento você pode pedir o dinheiro de volta.</p>
       </div>
     </div>
   );
@@ -3256,6 +3392,49 @@ function PaymentRow({ payment, onEdit, onRemove }) {
 }
 
 
+// cancelar assinatura: se ainda está nos 7 dias, a pessoa escolhe entre reembolso e ficar até o fim do período
+function CancelarModal({ previa, planoInfo, busy, onEscolher, onClose }) {
+  const d = previa.dados;
+  const aviso = planoInfo.usados > 10 ? ` Você tem ${planoInfo.usados} clientes: acima de 10 só dá para consultar, baixar e apagar até assinar de novo.` : "";
+  const btn = (cor, texto, modo) => (
+    <button onClick={() => onEscolher(modo)} disabled={busy} style={{ background: cor, color: T.onColor }} className="w-full rounded-full py-2.5 text-sm font-medium disabled:opacity-50">{busy ? "Aguarde…" : texto}</button>
+  );
+  return (
+    <div className="fixed inset-0 z-[60] flex items-center justify-center px-4">
+      <div onClick={() => { if (!busy) onClose(); }} className="absolute inset-0" style={OVERLAY} />
+      <div style={CARD} className="relative w-full max-w-sm rounded-2xl p-5 max-h-[90dvh] overflow-y-auto">
+        <p style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-lg font-semibold mb-1.5">Cancelar a assinatura?</p>
+        {!d ? (
+          <p style={{ color: T.muted }} className="text-sm mb-4">Consultando…</p>
+        ) : d.atrasada ? (
+          <>
+            <p style={{ color: T.muted }} className="text-sm mb-4">Você deixa de ser cobrado. Como o pagamento está em atraso, o plano Grátis (até 10 clientes) já vale agora.{aviso} Nenhum dado é apagado.</p>
+            <div className="space-y-2">{btn(T.red, "Cancelar assinatura", "fim_do_periodo")}</div>
+          </>
+        ) : d.reembolso?.elegivel ? (
+          <>
+            <p style={{ color: T.muted }} className="text-sm mb-3">Você assinou há poucos dias e ainda pode desistir <b>com reembolso até {dataBR(d.reembolso.ate)}</b>. Nenhum dado é apagado em nenhuma das opções.{aviso}</p>
+            <div className="space-y-2">
+              {btn(T.red, `Cancelar e receber ${fmt(d.reembolso.valor)} de volta`, "reembolsar")}
+              <p style={{ color: T.muted }} className="text-[11px] -mt-0.5 mb-1">O plano termina agora e você volta ao Grátis.</p>
+              {btn(T.goldSoft, d.validoAte ? `Cancelar e ficar até ${dataBR(d.validoAte)}` : "Cancelar assinatura", "fim_do_periodo")}
+              <p style={{ color: T.muted }} className="text-[11px] -mt-0.5">Sem reembolso. Não renova.</p>
+            </div>
+          </>
+        ) : (
+          <>
+            <p style={{ color: T.muted }} className="text-sm mb-4">
+              {d.validoAte ? `Você deixa de ser cobrado e continua com o plano ${planoInfo.plano.nome} até ${dataBR(d.validoAte)}, o fim do período que já pagou. Depois volta ao plano Grátis (até 10 clientes).` : `Você deixa de ser cobrado e volta ao plano Grátis (até 10 clientes).`} O prazo de 7 dias para reembolso já passou.{aviso} Nenhum dado é apagado.
+            </p>
+            <div className="space-y-2">{btn(T.red, "Cancelar assinatura", "fim_do_periodo")}</div>
+          </>
+        )}
+        <button onClick={onClose} disabled={busy} style={{ background: T.paperSoft, color: T.textPaper, border: `1px solid ${T.line}` }} className="w-full rounded-full py-2.5 text-sm font-medium mt-3 disabled:opacity-50">Manter assinatura</button>
+      </div>
+    </div>
+  );
+}
+
 function ConfirmModal({ title, message, onCancel, onConfirm, confirmLabel = "Remover", confirmColor = T.red, cancelLabel = "Cancelar", children }) {
   return (
     <div className="fixed inset-0 z-[60] flex items-center justify-center px-4">
@@ -3711,12 +3890,18 @@ O AGIOPAY é uma ferramenta de gestão financeira e de clientes: controle de rec
 Você é o único responsável pelas relações financeiras, contratos e cobranças que registra dentro do aplicativo, incluindo a legalidade das taxas de juros praticadas nas suas próprias operações com terceiros. O AGIOPAY apenas organiza informações que você mesmo insere.
 
 3. Dados e privacidade
-Seus dados ficam armazenados de forma isolada por conta (cada usuário só acessa os próprios registros). Não compartilhamos esses dados com terceiros. Você pode excluir sua conta e seus dados a qualquer momento.
+Seus dados ficam armazenados de forma isolada por conta (cada usuário só acessa os próprios registros). Não compartilhamos esses dados com terceiros. Você pode baixar tudo num backup a qualquer momento e pode excluir sua conta e seus dados quando quiser, em Minha conta. A exclusão apaga tudo de forma definitiva, sem como recuperar. Se você tiver uma assinatura paga, ela é cancelada na hora, sem reembolso (para reembolso, cancele a assinatura antes, dentro do prazo abaixo).
 
-4. Sem garantias
+4. Planos, pagamento, cancelamento e reembolso
+O plano Grátis permite até 10 clientes cadastrados. Os planos pagos (Básico, Profissional e Ilimitado) são mensais, sem fidelidade, e o valor aparece antes de você assinar. O pagamento é processado pelo Asaas, por PIX, cartão ou boleto; o AGIOPAY não guarda dados do seu cartão. O cartão renova sozinho; PIX e boleto precisam ser pagos todo mês.
+Você pode cancelar quando quiser, em Minha conta. Ao cancelar, você deixa de ser cobrado e continua com o plano até o fim do período que já pagou. Seus dados não são apagados.
+Reembolso: até 7 dias depois do primeiro pagamento você pode cancelar e receber o valor de volta (uma vez por conta). Nesse caso o plano termina na hora. Depois dos 7 dias, não há reembolso do período já pago.
+Se você ficar com mais clientes do que o seu plano permite (por exemplo, depois de cancelar ou atrasar), continua vendo, baixando e apagando seus dados, mas não cadastra nem altera nada até assinar um plano que comporte seus clientes ou apagar clientes.
+
+5. Sem garantias
 A ferramenta é fornecida "como está". Cálculos de juros e vencimentos são auxiliares — confira sempre os valores antes de tomar decisões financeiras importantes.
 
-5. Alterações
+6. Alterações
 Estes termos podem ser atualizados conforme o produto evolui.
 
 Este é um resumo funcional, não um parecer jurídico. Se você usa o AGIOPAY para fins comerciais, vale consultar um advogado sobre a legislação aplicável às suas operações.`;
@@ -3793,8 +3978,8 @@ function PlanosPublico({ planos, onComecar, onEntrar }) {
     ["O que conta como cliente?", "Cada pessoa cadastrada na aba Clientes. Os empréstimos e pagamentos dela não contam a mais."],
     ["E se eu passar do limite do plano?", "Você não perde nada. Continua vendo, baixando e apagando seus dados. Para cadastrar mais clientes, escolha um plano maior."],
     ["Posso trocar de plano?", "Sim, em Minha conta, quando quiser. O limite novo vale na hora e o valor novo vale a partir da próxima cobrança."],
-    ["Posso cancelar?", "Sim, sozinho, em Minha conta. Você deixa de ser cobrado e continua com o plano até o fim do período que já pagou. Depois volta ao Grátis, e nenhum dado é apagado."],
-    ["Como eu pago?", "Por PIX, boleto ou cartão, na página segura do Asaas. O AGIOPAY não vê nem guarda os dados do seu cartão."],
+    ["Posso cancelar? E reembolso?", "Sim, sozinho, em Minha conta. Até 7 dias depois do primeiro pagamento você cancela e recebe o valor de volta. Depois disso, cancela e continua com o plano até o fim do período pago, sem renovar. Em qualquer caso, nenhum dado é apagado."],
+    ["Como eu pago?", "Por PIX, cartão ou boleto, pelo Asaas. O PIX aparece dentro do próprio app. O cartão renova sozinho; PIX e boleto você paga todo mês. O AGIOPAY não vê nem guarda os dados do seu cartão."],
     ["Já tenho um backup com muitos clientes.", "Ao restaurar, o AGIOPAY confere o tamanho do arquivo antes de gravar e sugere o plano certo. Nada é gravado até você escolher."],
   ];
   return (
@@ -3852,7 +4037,7 @@ function SobrePublico({ onComecar, onPlanos }) {
     "Cada conta só enxerga os próprios dados. A separação é feita no banco de dados, não só na tela.",
     "A conexão é protegida (HTTPS) e o acesso é por email e senha, que você troca quando quiser.",
     "O pagamento é feito no Asaas. O AGIOPAY não vê nem guarda os dados do seu cartão.",
-    "Seus dados são seus: baixe tudo num backup, em planilha ou em PDF, quando quiser.",
+    "Seus dados são seus: baixe tudo num backup, em planilha ou em PDF, e exclua sua conta e seus dados quando quiser.",
     "Se o pagamento atrasar, nada é apagado. Você continua vendo e baixando os seus dados.",
     "Antes de restaurar um backup ou importar uma planilha, o app confere se cabe no seu plano e avisa antes de gravar.",
   ];
@@ -3962,7 +4147,12 @@ function AuthScreen({ permitirEsqueci = false, permitirCadastro = false, embutid
   const [showSenha, setShowSenha] = useState(false);
   const [showTermos, setShowTermos] = useState(false);
   const [err, setErr] = useState("");
-  const [info, setInfo] = useState("");
+  const [info, setInfo] = useState(() => {
+    try {
+      if (sessionStorage.getItem("agiopay_conta_excluida")) { sessionStorage.removeItem("agiopay_conta_excluida"); return "Sua conta e todos os seus dados foram excluídos."; }
+    } catch { /* sem armazenamento: só não mostra o aviso */ }
+    return "";
+  });
   const [busy, setBusy] = useState(false);
 
   const emailValido = /\S+@\S+\.\S+/.test(email);
@@ -4125,12 +4315,35 @@ function AuthScreen({ permitirEsqueci = false, permitirCadastro = false, embutid
   );
 }
 
-function AccountModal({ user, nomeUsuario, online, backupBusy, ultimoBackup, onBaixarBackup, onRestaurarBackup, onClose, onUpdated, planoInfo, onVerPlanos, onAtualizarPlano, onCancelarPlano }) {
+function AccountModal({ user, nomeUsuario, online, backupBusy, ultimoBackup, onBaixarBackup, onRestaurarBackup, onClose, onUpdated, planoInfo, onVerPlanos, onAtualizarPlano, onCancelarPlano, onPreviaCancelar, onExcluirConta }) {
   const [showTabela, setShowTabela] = useState(false);
   const [arquivoRestaurar, setArquivoRestaurar] = useState(null);
   const [msgBackup, setMsgBackup] = useState(null); // { ok } | { erro }
-  const [confirmarCancelar, setConfirmarCancelar] = useState(false);
+  const [previa, setPrevia] = useState(null); // null | { dados } (cancelar assinatura aberto)
   const [busyCancelar, setBusyCancelar] = useState(false);
+  const [abrirExcluir, setAbrirExcluir] = useState(false);
+  const [textoExcluir, setTextoExcluir] = useState("");
+  const [busyExcluir, setBusyExcluir] = useState(false);
+  const [erroExcluir, setErroExcluir] = useState("");
+  const abrirCancelar = async () => {
+    setMsgPlano(null);
+    setPrevia({ dados: null });
+    const r = await onPreviaCancelar();
+    if (r.erro) { setPrevia(null); setMsgPlano({ erro: r.erro }); } else setPrevia({ dados: r.dados });
+  };
+  const escolherCancelar = async (modo) => {
+    setBusyCancelar(true);
+    const r = await onCancelarPlano(modo);
+    setBusyCancelar(false);
+    setPrevia(null);
+    setMsgPlano(r);
+  };
+  const excluirTudo = async () => {
+    setBusyExcluir(true);
+    setErroExcluir("");
+    const r = await onExcluirConta();
+    if (r?.erro) { setBusyExcluir(false); setErroExcluir(r.erro); }
+  };
   const [msgPlano, setMsgPlano] = useState(null); // { ok } | { erro }
   const [nome, setNome] = useState(nomeUsuario || "");
   const [novaSenha, setNovaSenha] = useState("");
@@ -4218,35 +4431,13 @@ function AccountModal({ user, nomeUsuario, online, backupBusy, ultimoBackup, onB
               <div className="flex flex-wrap items-center gap-3">
                 <button onClick={onVerPlanos} style={{ background: T.green, color: T.onColor }} className="rounded-full px-4 py-2.5 text-xs font-medium">{planoInfo.pagante ? "Mudar de plano" : planoInfo.cancelando ? "Reativar" : "Ver planos"}</button>
                 <button onClick={onAtualizarPlano} style={{ color: T.muted }} className="text-xs underline py-2.5">Já paguei? Atualizar</button>
-                {planoInfo.podeCancelar && <button onClick={() => { setMsgPlano(null); setConfirmarCancelar(true); }} style={{ color: T.red }} className="text-xs underline py-2.5">Cancelar assinatura</button>}
+                {planoInfo.podeCancelar && <button onClick={abrirCancelar} style={{ color: T.red }} className="text-xs underline py-2.5">Cancelar assinatura</button>}
               </div>
             )}
           </div>
         )}
 
-        {confirmarCancelar && (
-          <ConfirmModal
-            title="Cancelar a assinatura?"
-            message={
-              (planoInfo.status === "atrasada"
-                ? "Você deixa de ser cobrado. Como o pagamento está em atraso, o plano Grátis (até 10 clientes) já vale agora."
-                : `Você deixa de ser cobrado e continua com o plano ${planoInfo.plano.nome} até o fim do período que já pagou. Depois volta ao plano Grátis (até 10 clientes).`) +
-              (planoInfo.usados > 10 ? ` Você tem ${planoInfo.usados} clientes: acima de 10 só dá para consultar, baixar e apagar até assinar de novo.` : "") +
-              " Nenhum dado é apagado."
-            }
-            confirmLabel={busyCancelar ? "Cancelando…" : "Cancelar assinatura"}
-            cancelLabel="Manter assinatura"
-            onCancel={() => { if (!busyCancelar) setConfirmarCancelar(false); }}
-            onConfirm={async () => {
-              if (busyCancelar) return;
-              setBusyCancelar(true);
-              const r = await onCancelarPlano();
-              setBusyCancelar(false);
-              setConfirmarCancelar(false);
-              setMsgPlano(r);
-            }}
-          />
-        )}
+        {previa && <CancelarModal previa={previa} planoInfo={planoInfo} busy={busyCancelar} onEscolher={escolherCancelar} onClose={() => setPrevia(null)} />}
 
         {planoInfo?.liberada && <DiagnosticoCobranca />}
 
@@ -4331,6 +4522,30 @@ function AccountModal({ user, nomeUsuario, online, backupBusy, ultimoBackup, onB
             {msgSenha && <p style={{ color: T.green }} className="text-xs mb-2">{msgSenha}</p>}
             <SubmitButton valid={senhaValida} busy={busySenha} label="Salvar nova senha" busyLabel="Salvando…" missing={senhaFaltando.join(", ")} onClick={salvarSenha} />
           </div>
+
+        <div style={{ borderTop: `1px solid ${T.line}` }} className="pt-5 mt-6">
+          <p style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-medium mb-1">Excluir minha conta</p>
+          <p style={{ color: T.muted }} className="text-xs mb-3">
+            Apaga para sempre a sua conta e todos os seus clientes, empréstimos e pagamentos. Não dá para desfazer.
+            {planoInfo?.podeCancelar ? " Sua assinatura será cancelada na hora, sem reembolso. Para pedir reembolso (até 7 dias depois de pagar), cancele a assinatura primeiro." : ""}
+          </p>
+          {!abrirExcluir ? (
+            <button onClick={() => setAbrirExcluir(true)} style={{ color: T.red, border: `1px solid ${T.red}` }} className="rounded-full px-4 py-2.5 text-xs font-medium">Quero excluir minha conta</button>
+          ) : (
+            <div style={{ background: T.redTint }} className="rounded-xl p-3">
+              <p style={{ color: T.textPaper }} className="text-xs mb-2">Antes, guarde uma cópia dos seus dados:</p>
+              <button onClick={onBaixarBackup} disabled={!online || backupBusy} style={{ background: T.green, color: T.onColor }} className="rounded-full px-4 py-2.5 text-xs font-medium disabled:opacity-50 mb-3">{backupBusy ? "Aguarde…" : "Baixar backup agora"}</button>
+              <Field label="Digite EXCLUIR para confirmar">
+                <input style={inputStyle} className="w-full rounded-lg px-3 py-2.5 text-sm outline-none" value={textoExcluir} onChange={(e) => setTextoExcluir(e.target.value)} placeholder="EXCLUIR" autoComplete="off" />
+              </Field>
+              {erroExcluir && <p style={{ color: T.red }} className="text-xs mb-2">{erroExcluir}</p>}
+              <div className="flex flex-wrap items-center gap-3">
+                <button onClick={excluirTudo} disabled={busyExcluir || !online || textoExcluir.trim().toUpperCase() !== "EXCLUIR"} style={{ background: T.red, color: T.onColor }} className="rounded-full px-4 py-2.5 text-xs font-medium disabled:opacity-40">{busyExcluir ? "Excluindo…" : "Excluir minha conta e meus dados"}</button>
+                <button onClick={() => { setAbrirExcluir(false); setTextoExcluir(""); setErroExcluir(""); }} disabled={busyExcluir} style={{ color: T.muted }} className="text-xs underline py-2.5">Desistir</button>
+              </div>
+            </div>
+          )}
+        </div>
 
       </div>
     </div>

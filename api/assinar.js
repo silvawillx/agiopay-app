@@ -6,10 +6,21 @@
 //   ASAAS_VALOR_BASICO / _PROFISSIONAL / _ILIMITADO   (opcional) trocam o preço de um plano
 //   SUPABASE_SERVICE_ROLE_KEY  chave de serviço do Supabase (segredo)
 //   SUPABASE_URL             (ou VITE_SUPABASE_URL)
+//   SITE_URL                 (opcional) endereço do site para a volta depois do pagamento; sem ele usa o do navegador
 
 import { createClient } from "@supabase/supabase-js";
 import { criarAsaas } from "../server/asaas.js";
 import { iniciarAssinatura, ErroHttp } from "../server/assinatura.js";
+
+// para onde o Asaas leva a pessoa depois de pagar: o próprio site (só https)
+function urlRetorno(req) {
+  try {
+    const u = new URL(process.env.SITE_URL || req.headers.origin || "");
+    return u.protocol === "https:" ? `${u.origin}/?pagamento=ok` : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export default async function handler(req, res) {
   if (req.method !== "POST") return res.status(405).json({ erro: "Método não permitido." });
@@ -37,6 +48,8 @@ export default async function handler(req, res) {
       usuario: { id: quem.user.id, email: quem.user.email, nome: quem.user.user_metadata?.nome || "" },
       cpfCnpj: corpo.cpfCnpj,
       plano: corpo.plano,
+      formaPagamento: corpo.formaPagamento,
+      retorno: urlRetorno(req),
     });
     return res.status(200).json(r);
   } catch (e) {

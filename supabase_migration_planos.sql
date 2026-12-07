@@ -33,10 +33,14 @@ create table if not exists public.assinaturas (
   asaas_subscription_id text,
   plano text,
   valido_ate timestamptz, -- quem cancelou continua com o plano até aqui (fim do período já pago)
+  reembolsado_em timestamptz, -- a conta já usou o reembolso de 7 dias (vale uma vez por conta)
+  reembolso_pendente_em timestamptz, -- pediu reembolso e o Asaas não devolveu sozinho: precisa de atenção
   atualizado_em timestamptz not null default now()
 );
 alter table public.assinaturas add column if not exists plano text;
 alter table public.assinaturas add column if not exists valido_ate timestamptz;
+alter table public.assinaturas add column if not exists reembolsado_em timestamptz;
+alter table public.assinaturas add column if not exists reembolso_pendente_em timestamptz;
 alter table public.assinaturas alter column status set default 'gratis';
 alter table public.assinaturas drop constraint if exists assinaturas_status_check;
 alter table public.assinaturas drop constraint if exists assinaturas_plano_check;
