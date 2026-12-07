@@ -144,7 +144,7 @@ export async function tratarEvento({ supa, corpo, agora = new Date() }) {
 
   // acha de quem é: pela assinatura, senão pelo cliente, senão pela referência (id do usuário)
   const procurar = async (coluna, valor) => {
-    const { data, error } = await supa.from("assinaturas").select("user_id, status").eq(coluna, valor).maybeSingle();
+    const { data, error } = await supa.from("assinaturas").select("user_id, status, reembolsado_em").eq(coluna, valor).maybeSingle();
     if (error) throw error;
     return data;
   };
@@ -155,7 +155,12 @@ export async function tratarEvento({ supa, corpo, agora = new Date() }) {
   if (!linha) return { ok: true, ignorado: "assinatura não encontrada" };
   if (linha.status === "liberada") return { ok: true, ignorado: "conta liberada nunca muda" };
 
-  const { error } = await supa.from("assinaturas").update({ status: novo, ...(novo === "ativa" || corpo.event === "PAYMENT_REFUNDED" ? { valido_ate: null } : {}), atualizado_em: agora.toISOString() }).eq("user_id", linha.user_id);
+  // estorno (pelo app OU direto no painel do Asaas): o dinheiro voltou, então o plano acaba, o reembolso
+  // da conta fica como usado e qualquer pedido de reembolso pendente está resolvido
+  const estorno = corpo.event === "PAYMENT_REFUNDED"
+    ? { valido_ate: null, reembolsado_em: linha.reembolsado_em || agora.toISOString(), reembolso_pendente_em: null }
+    : {};
+  const { error } = await supa.from("assinaturas").update({ status: novo, ...(novo === "ativa" ? { valido_ate: null } : {}), ...estorno, atualizado_em: agora.toISOString() }).eq("user_id", linha.user_id);
   if (error) throw error;
   return { ok: true, status: novo };
 }

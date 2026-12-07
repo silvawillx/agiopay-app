@@ -132,10 +132,22 @@ on conflict (user_id) do update set status = 'liberada', atualizado_em = now();
 alter policy "clientes update" on public.clientes
   using ((select auth.uid()) = user_id and (select public.pode_escrever()));
 
+-- Cada ligação entre tabelas só pode apontar para itens da PRÓPRIA conta (empréstimo -> cliente,
+-- parcela -> empréstimo, pagamento -> empréstimo e parcela). Sem isso, uma conta conseguiria ligar
+-- dados seus a itens de outra conta se soubesse o código dela.
 alter policy "emprestimos insert" on public.emprestimos
-  with check ((select auth.uid()) = user_id and (select public.pode_escrever()));
+  with check (
+    (select auth.uid()) = user_id
+    and (select public.pode_escrever())
+    and exists (select 1 from public.clientes c where c.id = emprestimos.cliente_id and c.user_id = (select auth.uid()))
+  );
 alter policy "emprestimos update" on public.emprestimos
-  using ((select auth.uid()) = user_id and (select public.pode_escrever()));
+  using ((select auth.uid()) = user_id and (select public.pode_escrever()))
+  with check (
+    (select auth.uid()) = user_id
+    and (select public.pode_escrever())
+    and exists (select 1 from public.clientes c where c.id = emprestimos.cliente_id and c.user_id = (select auth.uid()))
+  );
 
 alter policy "parcelas insert" on public.parcelas
   with check (
@@ -145,10 +157,24 @@ alter policy "parcelas insert" on public.parcelas
   );
 alter policy "parcelas update" on public.parcelas
   using ((select auth.uid()) = user_id and (select public.pode_escrever()))
-  with check ((select auth.uid()) = user_id and (select public.pode_escrever()));
+  with check (
+    (select auth.uid()) = user_id
+    and (select public.pode_escrever())
+    and exists (select 1 from public.emprestimos e where e.id = parcelas.emprestimo_id and e.user_id = (select auth.uid()))
+  );
 
 alter policy "pagamentos insert" on public.pagamentos
-  with check ((select auth.uid()) = user_id and (select public.pode_escrever()));
+  with check (
+    (select auth.uid()) = user_id
+    and (select public.pode_escrever())
+    and exists (select 1 from public.emprestimos e where e.id = pagamentos.emprestimo_id and e.user_id = (select auth.uid()))
+    and (pagamentos.parcela_id is null or exists (select 1 from public.parcelas p where p.id = pagamentos.parcela_id and p.user_id = (select auth.uid())))
+  );
 alter policy "pagamentos update" on public.pagamentos
   using ((select auth.uid()) = user_id and (select public.pode_escrever()))
-  with check ((select auth.uid()) = user_id and (select public.pode_escrever()));
+  with check (
+    (select auth.uid()) = user_id
+    and (select public.pode_escrever())
+    and exists (select 1 from public.emprestimos e where e.id = pagamentos.emprestimo_id and e.user_id = (select auth.uid()))
+    and (pagamentos.parcela_id is null or exists (select 1 from public.parcelas p where p.id = pagamentos.parcela_id and p.user_id = (select auth.uid())))
+  );
