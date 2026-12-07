@@ -878,8 +878,16 @@ function AppInner() {
       if (j.trocouPlano) {
         setShowPlanos(null);
         setMsgPagamento("Plano alterado! O novo valor vale a partir da próxima cobrança.");
-        setTimeout(() => setMsgPagamento(""), 8000);
         await carregarAssinatura();
+        // havia um backup esperando por mais espaço: sobe agora, tudo de uma vez
+        const arquivo = restauracaoPendente.current;
+        restauracaoPendente.current = null;
+        if (arquivo) {
+          setMsgPagamento("Plano alterado! Restaurando o backup…");
+          const r = await restaurarBackup(arquivo, true);
+          setMsgPagamento(r.ok ? `Plano alterado! ${r.ok}` : r.erro);
+        }
+        setTimeout(() => setMsgPagamento(""), 10000);
       }
     } catch (e) {
       // eslint-disable-next-line no-console
@@ -896,10 +904,20 @@ function AppInner() {
   };
   const modaisPlano = (
     <>
-      {showPlanos && <EscolherPlano planos={planos} info={infoPlano} motivo={showPlanos.motivo} busy={assinando} erro={erroAssinatura} onEscolher={escolherPlano} onClose={() => setShowPlanos(null)} />}
+      {showPlanos && <EscolherPlano planos={planos} info={infoPlano} motivo={showPlanos.motivo} sugestao={showPlanos.sugestao} busy={assinando} erro={erroAssinatura} onEscolher={escolherPlano} onClose={() => { restauracaoPendente.current = null; setShowPlanos(null); }} />}
       {pedirDoc && <PedirDocumento busy={assinando} onCancelar={() => setPedirDoc(null)} onConfirmar={(d) => { const pl = pedirDoc.plano; setPedirDoc(null); executarAssinatura(d, pl); }} />}
     </>
   );
+  // backup ou planilha que não cabe no plano: abre a escolha de plano já com a sugestão
+  const restauracaoPendente = useRef(null);
+  const conferirLimite = (novos, origem) => {
+    if (!infoPlano.conhecida || infoPlano.limite == null) return true;
+    const total = infoPlano.usados + novos;
+    if (total <= infoPlano.limite) return true;
+    setErroAssinatura("");
+    setShowPlanos({ sugestao: { novos, total, origem } });
+    return false;
+  };
   // no limite do plano, "Novo cliente" abre a escolha de plano em vez do formulário
   const abrirNovoCliente = () => {
     if (infoPlano.conhecida && infoPlano.limite != null && infoPlano.usados >= infoPlano.limite) {
@@ -1402,7 +1420,7 @@ function AppInner() {
   // recoloca no banco tudo que está no arquivo de backup. Não apaga nada:
   // o que existe hoje e não está no arquivo continua; o que tem o mesmo id
   // volta a ficar como estava no backup.
-  const restaurarBackup = async (file) => {
+  const restaurarBackup = async (file, jaConferido = false) => {
     let b;
     try {
       b = JSON.parse(await file.text());
@@ -1411,6 +1429,15 @@ function AppInner() {
     }
     if (b?.app !== "AGIOPAY" || b?.tipo !== "backup" || !Array.isArray(b.clientes)) {
       return { erro: "Esse arquivo não é um backup do AGIOPAY." };
+    }
+    if (!jaConferido) {
+      // clientes do arquivo que ainda não existem aqui (os que já existem só são atualizados)
+      const jaTenho = new Set(clients.map((c) => c.id));
+      const novos = b.clientes.filter((c) => !jaTenho.has(c.id)).length;
+      if (!conferirLimite(novos, "backup")) {
+        restauracaoPendente.current = file;
+        return { erro: "Nada foi restaurado: o backup não cabe no seu plano. Escolha um plano maior na tela que abriu." };
+      }
     }
     setBackupBusy(true);
     const etapas = [["clientes", b.clientes], ["emprestimos", b.emprestimos], ["parcelas", b.parcelas], ["pagamentos", b.pagamentos]];
@@ -1665,6 +1692,20 @@ function AppInner() {
 
       if (iNome === -1 || iValor === -1 || iTaxa === -1 || iData === -1) {
         setImportMsg({ tipo: "erro", texto: "O arquivo precisa ter pelo menos as colunas Nome, Valor, Taxa e Data. Baixe o modelo pra conferir o formato certo." });
+        setImporting(false);
+        return;
+      }
+
+      // quantas linhas viram cliente (mesma regra do laço abaixo)
+      let validas = 0;
+      for (let i = 1; i < linhas.length; i++) {
+        const r = linhas[i];
+        const v = parseFloat((r[iValor] || "").replace(",", "."));
+        const t = parseFloat((r[iTaxa] || "").replace(",", "."));
+        if ((r[iNome] || "").trim() && v > 0 && t >= 0 && parseDataBr(r[iData])) validas++;
+      }
+      if (!conferirLimite(validas, "planilha")) {
+        setImportMsg({ tipo: "erro", texto: "Nada foi importado: a planilha não cabe no seu plano. Escolha um plano maior na tela que abriu e importe de novo." });
         setImporting(false);
         return;
       }
@@ -2445,25 +2486,39 @@ function AvisoPlano({ info, onVerPlanos }) {
   );
 }
 
-function EscolherPlano({ planos, info, onEscolher, onClose, busy, erro, motivo }) {
+function EscolherPlano({ planos, info, onEscolher, onClose, busy, erro, motivo, sugestao }) {
+  // quantos clientes o plano precisa comportar: os de hoje, ou os de hoje + os do arquivo
+  const precisa = sugestao ? sugestao.total : info.usados;
+  const cabe = (p) => p.limite == null || precisa <= p.limite;
+  const recomendado = sugestao ? planos.filter((p) => p.valor > 0 && cabe(p)).sort((a, b) => a.valor - b.valor)[0]?.id : null;
+  const origem = sugestao?.origem === "planilha" ? "A planilha" : "O backup";
+  const plural = (n) => `${n} cliente${n === 1 ? "" : "s"}`;
   return (
     <div className="fixed inset-0 z-[65] flex items-end sm:items-center justify-center">
       <div onClick={onClose} className="absolute inset-0" style={{ background: "rgba(0,0,0,0.55)" }} />
       <div style={{ background: T.paper }} className="relative w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl p-5 max-h-[90dvh] overflow-y-auto">
         <div className="flex items-center justify-between mb-1">
-          <h2 style={{ color: T.textPaper, fontFamily: "'Fraunces', serif" }} className="text-xl font-semibold">Escolha seu plano</h2>
+          <h2 style={{ color: T.textPaper, fontFamily: "'Fraunces', serif" }} className="text-xl font-semibold">{sugestao ? `${origem} não cabe no plano ${info.plano.nome}` : "Escolha seu plano"}</h2>
           <button onClick={onClose} aria-label="Fechar" className="p-2 -m-2"><X size={20} style={{ color: T.muted }} /></button>
         </div>
-        <p style={{ color: T.muted }} className="text-xs mb-4">{motivo || `Você tem ${info.usados} cliente${info.usados === 1 ? "" : "s"}. O limite vale para clientes cadastrados.`}</p>
+        {sugestao ? (
+          <div className="text-xs mb-4" style={{ color: T.muted }}>
+            <p>Você tem <b>{plural(info.usados)}</b> e {origem.toLowerCase()} traz <b>{plural(sugestao.novos)}</b> novo{sugestao.novos === 1 ? "" : "s"}: ficaria com <b>{plural(sugestao.total)}</b>. O plano {info.plano.nome} permite {info.limite}.</p>
+            <p className="mt-1.5">{recomendado ? `Troque para um plano que comporte tudo e suba de uma vez. Nada foi gravado até agora.${info.pagante ? " Assim que o plano mudar, o arquivo sobe sozinho." : ` Depois do pagamento, volte e ${sugestao.origem === "planilha" ? "importe" : "restaure"} o mesmo arquivo.`}` : "Nenhum plano tem tanto espaço. Reduza o arquivo ou fale com a gente."}</p>
+          </div>
+        ) : (
+          <p style={{ color: T.muted }} className="text-xs mb-4">{motivo || `Você tem ${info.usados} cliente${info.usados === 1 ? "" : "s"}. O limite vale para clientes cadastrados.`}</p>
+        )}
 
         <div className="space-y-2.5">
           {planos.map((p) => {
             const atual = p.id === info.planoId;
-            const pequeno = p.limite != null && info.usados > p.limite;
+            const pequeno = !cabe(p);
+            const sugerido = p.id === recomendado;
             return (
-              <div key={p.id} style={{ border: `1px solid ${atual ? T.gold : T.line}`, background: atual ? T.goldTint : T.paperSoft }} className="rounded-2xl p-3.5">
+              <div key={p.id} style={{ border: `${sugerido ? 2 : 1}px solid ${sugerido ? T.green : atual ? T.gold : T.line}`, background: atual ? T.goldTint : T.paperSoft }} className="rounded-2xl p-3.5">
                 <div className="flex items-baseline justify-between gap-2">
-                  <span style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-semibold">{p.nome}{atual && <span style={{ color: T.goldSoft }} className="text-[11px] font-medium"> · seu plano</span>}</span>
+                  <span style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-semibold">{p.nome}{atual && <span style={{ color: T.goldSoft }} className="text-[11px] font-medium"> · seu plano</span>}{sugerido && <span style={{ color: T.green }} className="text-[11px] font-medium"> · recomendado</span>}</span>
                   <span style={{ color: T.textPaper }} className="text-sm font-semibold tabular-nums">{p.valor > 0 ? `${fmt(p.valor)}/mês` : "R$ 0"}</span>
                 </div>
                 <p style={{ color: T.muted }} className="text-xs mt-0.5">{rotuloLimite(p)}</p>
@@ -2474,7 +2529,7 @@ function EscolherPlano({ planos, info, onEscolher, onClose, busy, erro, motivo }
                     style={{ background: atual || pequeno ? T.line : T.green, color: atual || pequeno ? T.muted : T.onColor }}
                     className="mt-2.5 w-full rounded-full py-2.5 text-xs font-medium disabled:cursor-not-allowed"
                   >
-                    {busy ? "Aguarde…" : atual ? "Plano atual" : pequeno ? `Você tem ${info.usados} clientes` : info.pagante ? "Mudar para este plano" : "Assinar"}
+                    {busy ? "Aguarde…" : atual && !pequeno ? "Plano atual" : pequeno ? `Não comporta ${plural(precisa)}` : info.pagante ? "Mudar para este plano" : "Assinar"}
                   </button>
                 )}
               </div>
