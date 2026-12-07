@@ -3,13 +3,13 @@
 // Roda no SERVIDOR da Vercel. Variáveis de ambiente (todas SEM o prefixo VITE_):
 //   ASAAS_API_KEY            chave do Asaas (segredo)
 //   ASAAS_AMBIENTE           "sandbox" (testes, padrão) ou "production"
-//   ASAAS_VALOR_MENSAL       valor da mensalidade em R$ (padrão 15)
+//   ASAAS_VALOR_BASICO / _PROFISSIONAL / _ILIMITADO   (opcional) trocam o preço de um plano
 //   SUPABASE_SERVICE_ROLE_KEY  chave de serviço do Supabase (segredo)
 //   SUPABASE_URL             (ou VITE_SUPABASE_URL)
 
 import { createClient } from "@supabase/supabase-js";
 import { criarAsaas } from "../server/asaas.js";
-import { iniciarAssinatura, ErroHttp, PRECO_PADRAO } from "../server/assinatura.js";
+import { iniciarAssinatura, ErroHttp } from "../server/assinatura.js";
 
 export default async function handler(req, res) {
   if (req.method !== "POST") return res.status(405).json({ erro: "Método não permitido." });
@@ -29,7 +29,6 @@ export default async function handler(req, res) {
 
   const corpo = typeof req.body === "string" ? JSON.parse(req.body || "{}") : req.body || {};
   const asaas = criarAsaas({ apiKey: process.env.ASAAS_API_KEY, ambiente: process.env.ASAAS_AMBIENTE || "sandbox" });
-  const valor = Number(process.env.ASAAS_VALOR_MENSAL) || PRECO_PADRAO;
 
   try {
     const r = await iniciarAssinatura({
@@ -37,7 +36,7 @@ export default async function handler(req, res) {
       asaas,
       usuario: { id: quem.user.id, email: quem.user.email, nome: quem.user.user_metadata?.nome || "" },
       cpfCnpj: corpo.cpfCnpj,
-      valor,
+      plano: corpo.plano,
     });
     return res.status(200).json(r);
   } catch (e) {

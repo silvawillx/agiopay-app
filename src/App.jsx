@@ -827,7 +827,7 @@ function AppInner() {
   const [erroAssinatura, setErroAssinatura] = useState("");
   const carregarAssinatura = useCallback(async () => {
     if (!userId) { setAssinatura(null); return; }
-    const { data, error: errA } = await supabase.from("assinaturas").select("status, teste_ate, asaas_customer_id, asaas_subscription_id").eq("user_id", userId).maybeSingle();
+    const { data, error: errA } = await supabase.from("assinaturas").select("status, plano, asaas_customer_id, asaas_subscription_id").eq("user_id", userId).maybeSingle();
     if (!errA) setAssinatura(data || null);
   }, [userId]);
   const assinaturaRef = useRef(null);
@@ -842,7 +842,7 @@ function AppInner() {
         const r = await fetch("/api/verificar-pagamento", { method: "POST", headers: { Authorization: `Bearer ${data.session?.access_token || ""}` } });
         const j = await r.json().catch(() => null);
         if (r.ok && j?.mudou && j.status === "ativa") {
-          setMsgPagamento("Pagamento confirmado! Sua assinatura está ativa. Obrigado!");
+          setMsgPagamento("Pagamento confirmado! Seu plano está ativo. Obrigado!");
           setTimeout(() => setMsgPagamento(""), 8000);
         }
       }
@@ -858,13 +858,29 @@ function AppInner() {
     document.addEventListener("visibilitychange", aoVoltar);
     return () => document.removeEventListener("visibilitychange", aoVoltar);
   }, [carregarAssinatura, atualizarAssinatura]);
-  const acesso = avaliarAssinatura(assinatura);
-  const [pedirDoc, setPedirDoc] = useState(false);
-  const executarAssinatura = async (cpfCnpj) => {
+  // planos e preços em vigor (o servidor manda; se não der, usa os padrões)
+  const [planos, setPlanos] = useState(PLANOS_PADRAO);
+  useEffect(() => {
+    fetch("/api/planos")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => { if (Array.isArray(j?.planos) && j.planos.length) setPlanos(j.planos); })
+      .catch(() => {});
+  }, []);
+  const infoPlano = avaliarPlano(assinatura, planos, clients.length);
+  const [showPlanos, setShowPlanos] = useState(null); // null | { motivo }
+  const [consulta, setConsulta] = useState(false); // acima do limite: só consulta
+  const [pedirDoc, setPedirDoc] = useState(null); // null | { plano }
+  const executarAssinatura = async (cpfCnpj, plano) => {
     setAssinando(true);
     setErroAssinatura("");
     try {
-      await iniciarAssinatura(cpfCnpj);
+      const j = await iniciarAssinatura(cpfCnpj, plano);
+      if (j.trocouPlano) {
+        setShowPlanos(null);
+        setMsgPagamento("Plano alterado! O novo valor vale a partir da próxima cobrança.");
+        setTimeout(() => setMsgPagamento(""), 8000);
+        await carregarAssinatura();
+      }
     } catch (e) {
       // eslint-disable-next-line no-console
       console.error("AGIOPAY — erro ao abrir o pagamento:", e);
@@ -873,10 +889,25 @@ function AppInner() {
     setAssinando(false);
   };
   // quem ainda não tem cadastro no Asaas precisa informar CPF ou CNPJ (o Asaas exige pra cobrar)
-  const assinar = () => {
+  const escolherPlano = (plano) => {
     setErroAssinatura("");
-    if (assinatura?.asaas_customer_id) executarAssinatura("");
-    else setPedirDoc(true);
+    if (assinatura?.asaas_customer_id) executarAssinatura("", plano);
+    else setPedirDoc({ plano });
+  };
+  const modaisPlano = (
+    <>
+      {showPlanos && <EscolherPlano planos={planos} info={infoPlano} motivo={showPlanos.motivo} busy={assinando} erro={erroAssinatura} onEscolher={escolherPlano} onClose={() => setShowPlanos(null)} />}
+      {pedirDoc && <PedirDocumento busy={assinando} onCancelar={() => setPedirDoc(null)} onConfirmar={(d) => { const pl = pedirDoc.plano; setPedirDoc(null); executarAssinatura(d, pl); }} />}
+    </>
+  );
+  // no limite do plano, "Novo cliente" abre a escolha de plano em vez do formulário
+  const abrirNovoCliente = () => {
+    if (infoPlano.conhecida && infoPlano.limite != null && infoPlano.usados >= infoPlano.limite) {
+      setErroAssinatura("");
+      setShowPlanos({ motivo: `Você chegou ao limite de ${infoPlano.limite} clientes do plano ${infoPlano.plano.nome}. Escolha um plano maior para cadastrar mais.` });
+      return;
+    }
+    setShowAdd(true);
   };
 
   const salvarPreset = async (taxaJuros, prazoDias) => {
@@ -914,6 +945,8 @@ function AppInner() {
     if (msg.includes("emprestimos_prazo_positivo")) return "O prazo precisa ser maior que zero dias.";
     if (msg.includes("pagamentos_valor_positivo")) return "O valor do pagamento precisa ser maior que zero.";
     if (msg.includes("clientes_nome_nao_vazio")) return "O nome do cliente não pode ficar vazio.";
+    if (msg.includes("limite_clientes")) return "Você chegou ao limite de clientes do seu plano. Escolha um plano maior em Minha conta para cadastrar mais.";
+    if (msg.includes("row-level security")) return "Seu plano não permite alterar dados agora (limite de clientes ou assinatura em atraso). Veja seu plano em Minha conta.";
     return null;
   };
 
@@ -1714,19 +1747,18 @@ function AppInner() {
     );
   }
 
-  if (acesso.conhecida && !acesso.liberado) {
+  if (infoPlano.conhecida && infoPlano.excedeu && !consulta) {
     return (
       <PaywallScreen
-        info={acesso}
+        info={infoPlano}
         email={user.email}
-        onAssinar={assinar}
-        busy={assinando}
-        erro={erroAssinatura}
+        onVerPlanos={() => setShowPlanos({})}
+        onConsulta={() => setConsulta(true)}
         onAtualizar={atualizarAssinatura}
         onBackup={baixarBackup}
         backupBusy={backupBusy}
         onSair={() => supabase.auth.signOut()}
-        docModal={pedirDoc && <PedirDocumento busy={assinando} onCancelar={() => setPedirDoc(false)} onConfirmar={(d) => { setPedirDoc(false); executarAssinatura(d); }} />}
+        extra={modaisPlano}
       />
     );
   }
@@ -1768,7 +1800,7 @@ function AppInner() {
       <aside style={{ background: T.nav }} className="hidden lg:flex fixed inset-y-0 left-0 w-64 flex-col px-4 py-6 z-30">
         <div className="px-2"><Logo escuro /></div>
 
-        <button onClick={() => setShowAdd(true)} style={{ background: T.gold, color: T.onColor }} className="mt-7 flex items-center justify-center gap-2 rounded-xl py-2.5 text-sm font-semibold hover:brightness-110 active:scale-[0.98] transition">
+        <button onClick={abrirNovoCliente} style={{ background: T.gold, color: T.onColor }} className="mt-7 flex items-center justify-center gap-2 rounded-xl py-2.5 text-sm font-semibold hover:brightness-110 active:scale-[0.98] transition">
           <Plus size={17} strokeWidth={2.5} /> Novo cliente
         </button>
 
@@ -1828,7 +1860,7 @@ function AppInner() {
             </div>
             <div className="flex items-center gap-1.5 min-[360px]:gap-2 shrink-0">
               {sino}
-              <button onClick={() => setShowAdd(true)} title="Novo cliente" aria-label="Novo cliente" style={{ background: T.gold, color: T.onColor }} className="lg:hidden flex items-center justify-center gap-1.5 rounded-full h-9 w-9 min-[360px]:h-10 min-[360px]:w-10 sm:w-auto sm:px-4 text-sm font-semibold active:scale-95 transition-transform">
+              <button onClick={abrirNovoCliente} title="Novo cliente" aria-label="Novo cliente" style={{ background: T.gold, color: T.onColor }} className="lg:hidden flex items-center justify-center gap-1.5 rounded-full h-9 w-9 min-[360px]:h-10 min-[360px]:w-10 sm:w-auto sm:px-4 text-sm font-semibold active:scale-95 transition-transform">
                 <Plus size={17} strokeWidth={2.5} />
                 <span className="hidden sm:inline">Cliente</span>
               </button>
@@ -1844,7 +1876,7 @@ function AppInner() {
 
         <main className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 pt-5 sm:pt-6 lg:pt-8 pb-28 lg:pb-12">
         {msgPagamento && <div style={{ background: T.goldTint, color: T.textPaper, border: "1px solid #BFE3DE" }} className="rounded-xl px-4 py-3 text-sm mb-4">{msgPagamento}</div>}
-        {acesso.emTeste && <AvisoTeste info={acesso} onAssinar={assinar} busy={assinando} onAtualizar={assinatura?.asaas_subscription_id ? atualizarAssinatura : null} />}
+        <AvisoPlano info={infoPlano} onVerPlanos={() => setShowPlanos({})} />
         {erroAssinatura && <p style={{ color: T.red }} className="text-xs mb-3">{erroAssinatura}</p>}
         <StatusConexao online={online} pendentes={fila.length} sincronizando={sincronizando} copiaDe={copiaDe} onEnviar={async () => { if (await sincronizar()) loadClients(); }} />
 
@@ -1901,7 +1933,7 @@ function AppInner() {
             {view === "caixa" && <Caixa clients={enriched} onAbrirCliente={(clienteId) => setSelectedId(clienteId)} />}
 
             {view === "dashboard" && (
-              <Dashboard totals={totals} count={clients.length} atrasadosList={atrasadosList} evolucao={buildEvolucaoMensal(clients)} onVerClientes={() => setView("clientes")} onAddClient={() => setShowAdd(true)} nomeUsuario={nomeUsuario} />
+              <Dashboard totals={totals} count={clients.length} atrasadosList={atrasadosList} evolucao={buildEvolucaoMensal(clients)} onVerClientes={() => setView("clientes")} onAddClient={abrirNovoCliente} nomeUsuario={nomeUsuario} />
             )}
 
             {view === "clientes" && (
@@ -1984,7 +2016,7 @@ function AppInner() {
                 )}
 
                 {filtered.length === 0 ? (
-                  <EmptyState onAdd={() => setShowAdd(true)} hasSearch={!!search || filterStatus !== "todos"} />
+                  <EmptyState onAdd={abrirNovoCliente} hasSearch={!!search || filterStatus !== "todos"} />
                 ) : (
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
                     {filtered.map((c) => (
@@ -2023,7 +2055,7 @@ function AppInner() {
 
       {showAdd && <ClientLoanForm title="Novo cliente" initial={novoClienteForm()} onClose={() => setShowAdd(false)} onSave={addClientWithLoan} presets={taxaPresets} onSavePreset={salvarPreset} onRemovePreset={removerPreset} />}
 
-      {pedirDoc && <PedirDocumento busy={assinando} onCancelar={() => setPedirDoc(false)} onConfirmar={(d) => { setPedirDoc(false); executarAssinatura(d); }} />}
+      {modaisPlano}
 
       {showAccount && (
         <AccountModal
@@ -2036,9 +2068,9 @@ function AppInner() {
           onRestaurarBackup={restaurarBackup}
           onClose={() => setShowAccount(false)}
           onUpdated={(novoNome) => setNomeUsuario(novoNome)}
-          assinaturaInfo={acesso}
-          onAssinar={assinar}
-          assinando={assinando}
+          planoInfo={infoPlano}
+          onVerPlanos={() => { setShowAccount(false); setShowPlanos({}); }}
+          onAtualizarPlano={atualizarAssinatura}
         />
       )}
 
@@ -2254,39 +2286,53 @@ function TabelaCobranca({ vezesInicial, jurosInicial, onClose }) {
 }
 
 // ---------------- ASSINATURA ----------------
-const PRECO_MENSAL = 15; // R$ por mês (valor de teste; o definitivo vai pra configuração do servidor)
+// planos por quantidade de clientes (iguais aos de server/planos.js; o app usa os de
+// /api/planos, com o preço em vigor, quando consegue buscar)
+const PLANOS_PADRAO = [
+  { id: "gratis", nome: "Grátis", limite: 10, valor: 0 },
+  { id: "basico", nome: "Básico", limite: 50, valor: 29.9 },
+  { id: "profissional", nome: "Profissional", limite: 100, valor: 44.9 },
+  { id: "ilimitado", nome: "Ilimitado", limite: null, valor: 79.9 },
+];
+const rotuloLimite = (p) => (p.limite == null ? "Clientes ilimitados" : `Até ${p.limite} clientes`);
 
-// mesma regra do banco (função tem_acesso): liberada/ativa sempre; em teste só até a data
-function avaliarAssinatura(a) {
-  if (!a) return { conhecida: false, liberado: true }; // sem informação: não trava a tela (quem decide de verdade é o banco)
-  const agora = Date.now();
-  const testeAte = a.teste_ate ? new Date(a.teste_ate).getTime() : 0;
-  let liberado = false;
-  if (a.status === "liberada" || a.status === "ativa") liberado = true;
-  else if (a.status === "teste") liberado = testeAte > agora;
+// qual plano vale hoje e quanto do limite já foi usado (o banco aplica a mesma regra):
+// liberada = ilimitado; ativa = plano pago; qualquer outra situação volta ao Grátis
+function avaliarPlano(a, planos, usados) {
+  if (!a) return { conhecida: false };
+  const id = a.status === "liberada" ? "ilimitado" : a.status === "ativa" && a.plano ? a.plano : "gratis";
+  const plano = planos.find((p) => p.id === id) || planos[0];
+  const limite = plano.limite;
   return {
     conhecida: true,
     status: a.status,
-    liberado,
-    emTeste: a.status === "teste" && liberado,
-    testeAte: a.teste_ate || null,
-    diasRestantes: Math.max(0, Math.ceil((testeAte - agora) / 86400000)),
+    planoId: id,
+    plano,
+    planoAssinado: planos.find((p) => p.id === a.plano) || null,
+    limite,
+    usados,
+    liberada: a.status === "liberada",
+    pagante: a.status === "ativa",
+    excedeu: limite != null && usados > limite,
+    noLimite: limite != null && usados >= limite,
+    perto: limite != null && usados >= Math.ceil(limite * 0.8),
   };
 }
 
-// pede ao servidor o link de pagamento e leva o usuário até ele
-async function iniciarAssinatura(cpfCnpj = "") {
+// pede ao servidor o link de pagamento do plano e leva o usuário até ele
+async function iniciarAssinatura(cpfCnpj = "", plano) {
   const { data } = await supabase.auth.getSession();
   const token = data.session?.access_token;
   if (!token) throw new Error("sem sessão");
-  const r = await fetch("/api/assinar", { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ cpfCnpj }) });
+  const r = await fetch("/api/assinar", { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ cpfCnpj, plano }) });
   const j = await r.json().catch(() => ({}));
-  if (!r.ok || !j.url) {
+  if (!r.ok || (!j.url && !j.trocouPlano)) {
     const e = new Error(j.erro || "pagamento indisponível");
     e.amigavel = !!j.erro; // mensagem escrita pelo nosso servidor: pode mostrar pro usuário
     throw e;
   }
-  window.location.href = j.url;
+  if (j.url) window.location.href = j.url;
+  return j;
 }
 
 // CPF/CNPJ de quem vai pagar (o Asaas exige pra emitir a cobrança)
@@ -2383,54 +2429,96 @@ function PedirDocumento({ onConfirmar, onCancelar, busy }) {
   );
 }
 
-function AvisoTeste({ info, onAssinar, busy, onAtualizar }) {
-  const d = info.diasRestantes;
+// faixa no topo: perto do limite, no limite ou acima dele
+function AvisoPlano({ info, onVerPlanos }) {
+  if (!info.conhecida || info.limite == null || !info.perto) return null;
+  const texto = info.excedeu
+    ? `Seu plano ${info.plano.nome} permite ${info.limite} clientes e você tem ${info.usados}. Só dá para consultar e apagar clientes até assinar um plano maior.`
+    : info.noLimite
+    ? `Você chegou ao limite do plano ${info.plano.nome}: ${info.usados} de ${info.limite} clientes.`
+    : `Plano ${info.plano.nome}: ${info.usados} de ${info.limite} clientes.`;
   return (
-    <div style={{ background: T.amberTint, color: T.textPaper, border: "1px solid #F3D9B1" }} className="rounded-xl px-4 py-3 text-sm mb-4 flex flex-wrap items-center justify-between gap-2">
-      <span>
-        <b>Teste grátis:</b> {d > 1 ? `faltam ${d} dias` : d === 1 ? "falta 1 dia" : "termina hoje"}. Depois disso é preciso assinar para continuar criando e alterando empréstimos.
-      </span>
-      <span className="flex items-center gap-3 flex-wrap">
-        {onAtualizar && (
-          <button onClick={onAtualizar} style={{ color: T.muted }} className="text-xs underline py-2.5">Já paguei? Atualizar</button>
-        )}
-        <button onClick={onAssinar} disabled={busy} style={{ background: T.green, color: T.onColor }} className="rounded-full px-4 py-2.5 text-xs font-medium disabled:opacity-50">
-          {busy ? "Aguarde…" : "Assinar agora"}
-        </button>
-      </span>
+    <div style={{ background: info.excedeu ? T.redTint : T.amberTint, color: T.textPaper, border: `1px solid ${info.excedeu ? "#F2C4BE" : "#F3D9B1"}` }} className="rounded-xl px-4 py-3 text-sm mb-4 flex flex-wrap items-center justify-between gap-2">
+      <span>{texto}</span>
+      <button onClick={onVerPlanos} style={{ background: T.green, color: T.onColor }} className="rounded-full px-4 py-2.5 text-xs font-medium">Ver planos</button>
     </div>
   );
 }
 
-function PaywallScreen({ info, email, onAssinar, busy, erro, onAtualizar, onBackup, backupBusy, onSair, docModal }) {
-  const titulo = info.status === "atrasada" ? "Pagamento em atraso" : info.status === "cancelada" ? "Assinatura cancelada" : "Seu teste grátis terminou";
-  const texto = info.status === "atrasada"
-    ? "Não identificamos o pagamento da mensalidade. Regularize para voltar a criar e alterar empréstimos."
-    : info.status === "cancelada"
-    ? "Sua assinatura foi cancelada. Assine de novo para voltar a criar e alterar empréstimos."
-    : "Assine para continuar criando e alterando empréstimos.";
+function EscolherPlano({ planos, info, onEscolher, onClose, busy, erro, motivo }) {
   return (
-    <div style={{ background: T.ink, fontFamily: "'Inter', system-ui, sans-serif" }} className="min-h-[100dvh] w-full flex items-center justify-center px-4">
+    <div className="fixed inset-0 z-[65] flex items-end sm:items-center justify-center">
+      <div onClick={onClose} className="absolute inset-0" style={{ background: "rgba(0,0,0,0.55)" }} />
+      <div style={{ background: T.paper }} className="relative w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl p-5 max-h-[90dvh] overflow-y-auto">
+        <div className="flex items-center justify-between mb-1">
+          <h2 style={{ color: T.textPaper, fontFamily: "'Fraunces', serif" }} className="text-xl font-semibold">Escolha seu plano</h2>
+          <button onClick={onClose} aria-label="Fechar" className="p-2 -m-2"><X size={20} style={{ color: T.muted }} /></button>
+        </div>
+        <p style={{ color: T.muted }} className="text-xs mb-4">{motivo || `Você tem ${info.usados} cliente${info.usados === 1 ? "" : "s"}. O limite vale para clientes cadastrados.`}</p>
+
+        <div className="space-y-2.5">
+          {planos.map((p) => {
+            const atual = p.id === info.planoId;
+            const pequeno = p.limite != null && info.usados > p.limite;
+            return (
+              <div key={p.id} style={{ border: `1px solid ${atual ? T.gold : T.line}`, background: atual ? T.goldTint : T.paperSoft }} className="rounded-2xl p-3.5">
+                <div className="flex items-baseline justify-between gap-2">
+                  <span style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-semibold">{p.nome}{atual && <span style={{ color: T.goldSoft }} className="text-[11px] font-medium"> · seu plano</span>}</span>
+                  <span style={{ color: T.textPaper }} className="text-sm font-semibold tabular-nums">{p.valor > 0 ? `${fmt(p.valor)}/mês` : "R$ 0"}</span>
+                </div>
+                <p style={{ color: T.muted }} className="text-xs mt-0.5">{rotuloLimite(p)}</p>
+                {p.valor > 0 && (
+                  <button
+                    onClick={() => onEscolher(p.id)}
+                    disabled={busy || atual || pequeno}
+                    style={{ background: atual || pequeno ? T.line : T.green, color: atual || pequeno ? T.muted : T.onColor }}
+                    className="mt-2.5 w-full rounded-full py-2.5 text-xs font-medium disabled:cursor-not-allowed"
+                  >
+                    {busy ? "Aguarde…" : atual ? "Plano atual" : pequeno ? `Você tem ${info.usados} clientes` : info.pagante ? "Mudar para este plano" : "Assinar"}
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+        {erro && <p style={{ color: T.red }} className="text-xs mt-3">{erro}</p>}
+        <p style={{ color: T.muted }} className="text-[11px] mt-3">Você escolhe PIX, boleto ou cartão na próxima tela, direto no Asaas.</p>
+      </div>
+    </div>
+  );
+}
+
+// quando o plano não comporta os clientes que a pessoa já tem (por exemplo, depois de atrasar):
+// só consulta, backup, escolher plano ou apagar clientes
+function PaywallScreen({ info, email, onVerPlanos, onConsulta, onAtualizar, onBackup, backupBusy, onSair, extra }) {
+  const titulo = info.status === "atrasada" ? "Pagamento em atraso" : info.status === "cancelada" ? "Assinatura cancelada" : "Você passou do limite do seu plano";
+  const antes = info.planoAssinado ? ` do plano ${info.planoAssinado.nome}` : "";
+  const texto = info.status === "atrasada"
+    ? `Não identificamos o pagamento${antes}. Enquanto isso, o plano Grátis vale: até ${info.limite} clientes, e você tem ${info.usados}.`
+    : info.status === "cancelada"
+    ? `Sua assinatura${antes} foi cancelada. O plano Grátis vai até ${info.limite} clientes, e você tem ${info.usados}.`
+    : `O plano ${info.plano.nome} vai até ${info.limite} clientes, e você tem ${info.usados}.`;
+  return (
+    <div style={{ background: T.ink, fontFamily: "'Inter', system-ui, sans-serif" }} className="min-h-[100dvh] w-full flex items-center justify-center px-4 py-8">
       <div style={CARD} className="w-full max-w-sm rounded-3xl p-7 text-center">
         <ShieldCheck size={28} style={{ color: T.gold, margin: "0 auto 10px" }} />
         <h1 style={{ fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif", color: T.textPaper }} className="text-xl font-semibold mb-1.5">{titulo}</h1>
-        <p style={{ color: T.muted }} className="text-sm mb-1">{texto}</p>
-        <p style={{ color: T.textPaper }} className="text-sm mb-5"><b>{fmt(PRECO_MENSAL)}</b> por mês</p>
-        <button onClick={onAssinar} disabled={busy} style={{ background: T.green, color: T.onColor }} className="w-full rounded-full py-2.5 text-sm font-medium disabled:opacity-50">
-          {busy ? "Aguarde…" : "Assinar"}
-        </button>
-        {erro && <p style={{ color: T.red }} className="text-xs mt-2">{erro}</p>}
+        <p style={{ color: T.muted }} className="text-sm mb-5">{texto} Escolha um plano para voltar a criar e alterar tudo, ou apague clientes até ficar dentro do limite.</p>
+        <button onClick={onVerPlanos} style={{ background: T.green, color: T.onColor }} className="w-full rounded-full py-2.5 text-sm font-medium">Ver planos</button>
         <button onClick={onAtualizar} style={{ color: T.muted }} className="mt-1 py-2.5 px-2 text-xs underline">Já paguei, atualizar</button>
-        <div style={{ borderTop: `1px solid ${T.line}` }} className="mt-5 pt-4">
-          <p style={{ color: T.muted }} className="text-xs mb-2">Seus dados continuam guardados. Você pode baixar uma cópia a qualquer momento.</p>
-          <button onClick={onBackup} disabled={backupBusy} style={{ background: T.paperSoft, color: T.textPaper, border: `1px solid ${T.line}` }} className="rounded-full px-4 py-2.5 text-xs font-medium disabled:opacity-50">
-            {backupBusy ? "Aguarde…" : "Baixar meus dados"}
-          </button>
+        <div style={{ borderTop: `1px solid ${T.line}` }} className="mt-4 pt-4">
+          <p style={{ color: T.muted }} className="text-xs mb-2">Seus dados continuam guardados.</p>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <button onClick={onConsulta} style={{ background: T.paperSoft, color: T.textPaper, border: `1px solid ${T.line}` }} className="rounded-full px-4 py-2.5 text-xs font-medium">Só consultar</button>
+            <button onClick={onBackup} disabled={backupBusy} style={{ background: T.paperSoft, color: T.textPaper, border: `1px solid ${T.line}` }} className="rounded-full px-4 py-2.5 text-xs font-medium disabled:opacity-50">
+              {backupBusy ? "Aguarde…" : "Baixar meus dados"}
+            </button>
+          </div>
         </div>
         <p style={{ color: T.muted }} className="text-xs mt-4">Conta: {email}</p>
         <button onClick={onSair} style={{ color: T.muted }} className="py-2.5 px-3 text-xs underline">Sair</button>
       </div>
-      {docModal}
+      {extra}
     </div>
   );
 }
@@ -3657,7 +3745,7 @@ function AuthScreen({ permitirEsqueci = false, permitirCadastro = false }) {
           {mode === "login" ? "Entrar" : mode === "cadastro" ? "Criar conta" : "Recuperar senha"}
         </h1>
         <p style={{ color: T.muted }} className="text-sm mt-1 mb-6">
-          {mode === "login" ? "Use o seu email e a sua senha." : mode === "cadastro" ? `Teste grátis por 7 dias. Depois ${fmt(PRECO_MENSAL)} por mês, sem fidelidade.` : "Mandamos um link pro seu email."}
+          {mode === "login" ? "Use o seu email e a sua senha." : mode === "cadastro" ? "Grátis até 10 clientes. Para ter mais, é só escolher um plano depois." : "Mandamos um link pro seu email."}
         </p>
 
         {mode === "cadastro" && (
@@ -3741,7 +3829,7 @@ function AuthScreen({ permitirEsqueci = false, permitirCadastro = false }) {
   );
 }
 
-function AccountModal({ user, nomeUsuario, online, backupBusy, ultimoBackup, onBaixarBackup, onRestaurarBackup, onClose, onUpdated, assinaturaInfo, onAssinar, assinando }) {
+function AccountModal({ user, nomeUsuario, online, backupBusy, ultimoBackup, onBaixarBackup, onRestaurarBackup, onClose, onUpdated, planoInfo, onVerPlanos, onAtualizarPlano }) {
   const [showTabela, setShowTabela] = useState(false);
   const [arquivoRestaurar, setArquivoRestaurar] = useState(null);
   const [msgBackup, setMsgBackup] = useState(null); // { ok } | { erro }
@@ -3815,24 +3903,34 @@ function AccountModal({ user, nomeUsuario, online, backupBusy, ultimoBackup, onB
           <SubmitButton valid={nomeValido} busy={busyNome} label="Salvar nome" busyLabel="Salvando…" missing="nome" onClick={salvarNome} />
         </div>
 
-        {assinaturaInfo?.conhecida && (
+        {planoInfo?.conhecida && (
           <div style={{ borderTop: `1px solid ${T.line}` }} className="pt-5 mb-6">
-            <p style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-medium mb-1">Assinatura</p>
-            <p style={{ color: T.muted }} className="text-xs mb-3">
-              {assinaturaInfo.status === "liberada" && "Conta liberada: sem cobrança."}
-              {assinaturaInfo.status === "ativa" && `Assinatura ativa (${fmt(PRECO_MENSAL)} por mês).`}
-              {assinaturaInfo.emTeste && `Teste grátis até ${new Date(assinaturaInfo.testeAte).toLocaleDateString("pt-BR")} (${assinaturaInfo.diasRestantes} dia${assinaturaInfo.diasRestantes === 1 ? "" : "s"}). Depois: ${fmt(PRECO_MENSAL)} por mês.`}
-              {!assinaturaInfo.liberado && "Sua assinatura precisa ser regularizada."}
+            <p style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-medium mb-1">Meu plano</p>
+            <p style={{ color: T.textPaper }} className="text-sm">
+              <b>{planoInfo.liberada ? "Conta liberada" : planoInfo.plano.nome}</b>
+              {planoInfo.pagante && planoInfo.plano.valor > 0 ? ` · ${fmt(planoInfo.plano.valor)}/mês` : ""}
             </p>
-            {(assinaturaInfo.emTeste || !assinaturaInfo.liberado) && (
-              <button onClick={onAssinar} disabled={assinando} style={{ background: T.green, color: T.onColor }} className="rounded-full px-4 py-2.5 text-xs font-medium disabled:opacity-50">
-                {assinando ? "Aguarde…" : "Assinar"}
-              </button>
+            {planoInfo.limite != null ? (
+              <>
+                <div style={{ background: T.paperSoft, border: `1px solid ${T.line}` }} className="h-2 rounded-full overflow-hidden my-2">
+                  <div style={{ width: `${Math.min(100, (planoInfo.usados / planoInfo.limite) * 100)}%`, background: planoInfo.excedeu ? T.red : planoInfo.perto ? T.goldSoft : T.green }} className="h-full rounded-full" />
+                </div>
+                <p style={{ color: planoInfo.excedeu ? T.red : T.muted }} className="text-xs mb-3">{planoInfo.usados} de {planoInfo.limite} clientes</p>
+              </>
+            ) : (
+              <p style={{ color: T.muted }} className="text-xs mb-3">{planoInfo.liberada ? "Clientes ilimitados, sem cobrança." : `Clientes ilimitados (${planoInfo.usados} cadastrados).`}</p>
+            )}
+            {planoInfo.status === "atrasada" && <p style={{ color: T.red }} className="text-xs mb-3">Pagamento em atraso: enquanto isso vale o plano Grátis.</p>}
+            {!planoInfo.liberada && (
+              <div className="flex flex-wrap items-center gap-3">
+                <button onClick={onVerPlanos} style={{ background: T.green, color: T.onColor }} className="rounded-full px-4 py-2.5 text-xs font-medium">{planoInfo.pagante ? "Mudar de plano" : "Ver planos"}</button>
+                <button onClick={onAtualizarPlano} style={{ color: T.muted }} className="text-xs underline py-2.5">Já paguei? Atualizar</button>
+              </div>
             )}
           </div>
         )}
 
-        {assinaturaInfo?.status === "liberada" && <DiagnosticoCobranca />}
+        {planoInfo?.liberada && <DiagnosticoCobranca />}
 
         <div style={{ borderTop: `1px solid ${T.line}` }} className="pt-5 mb-6">
           <p style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-medium mb-1">Tabela de cobrança</p>
