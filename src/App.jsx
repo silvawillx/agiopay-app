@@ -44,6 +44,9 @@ const T = {
   navMuted: "#8FA79E",
   navAccent: "#5EEAD4",
 };
+// email de contato/suporte (público): definido em VITE_EMAIL_CONTATO (.env.production / Vercel)
+const EMAIL_CONTATO = String(import.meta.env.VITE_EMAIL_CONTATO || "").trim();
+
 const CARD = { background: T.paper, border: `1px solid ${T.line}`, boxShadow: T.shadow };
 const OVERLAY = { background: "rgba(12,29,24,0.45)", backdropFilter: "blur(3px)", WebkitBackdropFilter: "blur(3px)" };
 const FONT_DISPLAY = "'Plus Jakarta Sans', 'Inter', sans-serif";
@@ -79,7 +82,7 @@ function Avatar({ nome = "", claro = false }) {
   return (
     <span
       style={{ background: claro ? T.goldTint : T.navSoft, color: claro ? T.goldSoft : T.navAccent, fontFamily: FONT_DISPLAY }}
-      className="w-10 h-10 shrink-0 rounded-full flex items-center justify-center text-sm font-bold"
+      className="w-9 h-9 min-[360px]:w-10 min-[360px]:h-10 shrink-0 rounded-full flex items-center justify-center text-sm font-bold"
     >
       {iniciais}
     </span>
@@ -107,6 +110,15 @@ function addDias(iso, n) {
   const d = parseISO(iso);
   d.setDate(d.getDate() + n);
   return isoLocal(d);
+}
+// soma `n` meses mantendo o mesmo dia (31 → último dia do mês que não tem 31)
+function addMeses(iso, n) {
+  const d = parseISO(iso);
+  const dia = d.getDate();
+  const alvo = new Date(d.getFullYear(), d.getMonth() + n, 1);
+  const ultimo = new Date(alvo.getFullYear(), alvo.getMonth() + 1, 0).getDate();
+  alvo.setDate(Math.min(dia, ultimo));
+  return isoLocal(alvo);
 }
 function diasEntreISO(a, b) {
   return Math.round((parseISO(b) - parseISO(a)) / 86400000);
@@ -231,8 +243,170 @@ function calcularEmprestimoParcelado(l) {
   };
 }
 
+// parcelado mensal: juro simples (% ao mês × nº de meses) sobre o valor emprestado,
+// dividido em parcelas iguais. A última parcela absorve o arredondamento para a
+// soma bater certinho em centavos.
+function calcularParcelasMensais({ valor, taxaMensal, n, primeira }) {
+  const jurosMes = Math.round(valor * (taxaMensal || 0) * n) / 100;
+  const total = Math.round((valor + jurosMes) * 100) / 100;
+  const cada = Math.round((total / n) * 100) / 100;
+  const valores = Array.from({ length: n }, (_, i) => (i === n - 1 ? Math.round((total - cada * (n - 1)) * 100) / 100 : cada));
+  const datas = Array.from({ length: n }, (_, i) => addMeses(primeira, i));
+  return { jurosMes, total, cada, valores, datas };
+}
+
+// datas em que o juro diário soma: os próximos `n` dias de cobrança depois do empréstimo
+function datasJurosDiario(dataEmprestimo, dias, pularFeriados, n) {
+  if (!dataEmprestimo || !(n > 0) || !dias?.length) return [];
+  const ini = primeiraCobrancaApos(dataEmprestimo, dias, pularFeriados);
+  return gerarDatasCobranca(ini, n, dias, pularFeriados).datas;
+}
+
+// empréstimo de juros diário: o juro total combinado (taxa × valor) é dividido
+// em partes iguais pelos dias de cobrança; a cada dia de cobrança que passa soma
+// uma parte, até chegar no total. O cliente paga quando e quanto puder.
+function calcularEmprestimoJurosDiario(l) {
+  const hoje = hojeISO();
+  // em centavos pra não acumular erro de arredondamento
+  const totalC = Math.round(l.valor * (l.taxaJuros || 0));
+  const diaC = l.taxaDia > 0 ? Math.round(l.valor * l.taxaDia) : 0;
+  // modelo novo: % por dia × quantidade de dias de cobrança (prazoDias); o juro total é o resultado.
+  // modelo antigo (sem taxa por dia): o juro total é dividido igualmente em `prazoDias` dias.
+  const nDias = l.prazoDias;
+  const datas = datasJurosDiario(l.dataEmprestimo, l.diasCobranca, l.pularFeriados, nDias);
+  const n = datas.length || 1;
+  const jurosTotal = totalC / 100;
+  const jurosAte = (ate) => {
+    const c = datas.filter((d) => d <= ate).length;
+    if (c >= n) return jurosTotal;
+    return diaC > 0 ? Math.min(totalC, c * diaC) / 100 : Math.round((totalC * c) / n) / 100;
+  };
+
+  // o juro para de somar no dia em que o empréstimo foi quitado
+  const pagamentos = [...(l.pagamentos || [])].sort((a, b) => (a.data < b.data ? -1 : a.data > b.data ? 1 : 0));
+  let acumulado = 0;
+  let quitadoEm = null;
+  for (const p of pagamentos) {
+    acumulado += p.valor;
+    if (acumulado >= l.valor + jurosAte(p.data) - 0.01) {
+      quitadoEm = p.data;
+      break;
+    }
+  }
+
+  const ate = quitadoEm || hoje;
+  const juros = jurosAte(ate);
+  const totalDevido = l.valor + juros;
+  const totalPago = pagamentos.reduce((s, p) => s + p.valor, 0);
+  const saldo = Math.max(0, totalDevido - totalPago);
+  const status = saldo <= 0.01 ? "positivo" : "negativo";
+
+  const vencimentoISO = datas.length ? datas[datas.length - 1] : addDias(l.dataEmprestimo, l.prazoDias || 30);
+  const diasAtraso = diasEntreISO(vencimentoISO, hoje);
+  const atrasado = status === "negativo" && diasAtraso > 0;
+
+  return {
+    diario: true,
+    periodos: 1,
+    prazoDias: l.prazoDias,
+    juros,
+    jurosTotal,
+    jurosDia: diaC > 0 ? diaC / 100 : jurosTotal / n,
+    taxaDia: l.taxaDia > 0 ? l.taxaDia : null,
+    diasContados: datas.filter((d) => d <= ate).length,
+    diasTotal: n,
+    totalDevido,
+    totalPago,
+    saldo,
+    status,
+    vencimento: parseISO(vencimentoISO),
+    diasAtraso,
+    atrasado,
+    quitadoEm,
+  };
+}
+
+// ---- pagamento diário (como a tabela de cobrança): o juro é fixo no total (ex.: 20%),
+// o cliente paga uma parcela igual por dia de cobrança, e o que não pagou num dia soma
+// na cobrança do dia seguinte (rolagem automática, sem parcelas separadas).
+const arred2 = (x) => Math.round(x * 100) / 100;
+
+// valor do empréstimo + juro total ÷ vezes = parcela por dia (a última absorve os centavos)
+function parcelaDiaria(valor, jurosTotalPct, vezes) {
+  const total = arred2(valor * (1 + (jurosTotalPct || 0) / 100));
+  const parcela = arred2(total / vezes);
+  return { total, parcela, ultima: arred2(total - parcela * (vezes - 1)) };
+}
+
+function calcularEmprestimoPagamentoDiario(l) {
+  const hoje = hojeISO();
+  const n = Math.max(1, l.prazoDias || 1);
+  const plano = datasJurosDiario(l.dataEmprestimo, l.diasCobranca, l.pularFeriados, n);
+  const ultima = plano.length ? plano[plano.length - 1] : addDias(l.dataEmprestimo, n);
+  const total = arred2(l.valor * (1 + (l.taxaJuros || 0) / 100));
+  const vd = l.valorDiario || 0;
+  const pagamentos = [...(l.pagamentos || [])].sort((a, b) => (a.data < b.data ? -1 : a.data > b.data ? 1 : 0));
+
+  const totalPago = pagamentos.reduce((s, p) => s + p.valor, 0);
+  let acumulado = 0;
+  let quitadoEm = null;
+  for (const p of pagamentos) {
+    acumulado += p.valor;
+    if (acumulado >= total - 0.01) { quitadoEm = p.data; break; }
+  }
+  const saldo = arred2(Math.max(0, total - totalPago));
+  const status = saldo <= 0.01 ? "positivo" : "negativo";
+
+  const kAntes = plano.filter((x) => x < hoje).length;
+  const kAte = plano.filter((x) => x <= hoje).length;
+  // cobrar até a data: parcela × dias previstos que já chegaram, menos o que já pagou
+  // (no último dia previsto e depois, cobra tudo que falta)
+  const cobrarEm = (data) => {
+    if (status === "positivo") return 0;
+    const k = plano.filter((x) => x <= data).length;
+    return data >= ultima ? saldo : arred2(Math.min(saldo, Math.max(0, vd * k - totalPago)));
+  };
+  const cobrarHoje = cobrarEm(hoje);
+  const proxima = plano.find((x) => x >= hoje) || null;
+
+  const atrasado = status === "negativo" && (totalPago < vd * kAntes - 0.01 || hoje > ultima);
+  let diasAtraso = 0;
+  let desdeAtraso = ultima;
+  if (atrasado) {
+    const iFalta = plano.findIndex((x, i) => x < hoje && vd * (i + 1) - totalPago > 0.01);
+    if (iFalta >= 0) { desdeAtraso = plano[iFalta]; diasAtraso = diasEntreISO(plano[iFalta], hoje); }
+    if (hoje > ultima && diasEntreISO(ultima, hoje) >= diasAtraso) { desdeAtraso = ultima; diasAtraso = diasEntreISO(ultima, hoje); }
+  }
+
+  return {
+    pagamentoDiario: true,
+    periodos: 1,
+    prazoDias: n,
+    juros: arred2(total - l.valor),
+    valorDiario: vd,
+    diasPrevistos: n,
+    diaAtual: kAte,
+    ultimaData: ultima,
+    cobrarHoje,
+    ehDiaDeCobranca: plano.includes(hoje),
+    proximaCobranca: proxima,
+    valorProxima: proxima ? cobrarEm(proxima) : cobrarHoje,
+    totalDevido: total,
+    totalPago,
+    saldo,
+    status,
+    vencimento: parseISO(ultima),
+    diasAtraso,
+    desdeAtraso,
+    atrasado,
+    quitadoEm,
+  };
+}
+
 function calcularEmprestimo(l) {
+  if (l.pagamentoDiario) return calcularEmprestimoPagamentoDiario(l);
   if (l.parcelado) return calcularEmprestimoParcelado(l);
+  if (l.jurosDiario) return calcularEmprestimoJurosDiario(l);
   const hoje = hojeISO();
   const prazoDias = l.prazoDias || 30;
   const taxa = (l.taxaJuros || 0) / 100;
@@ -284,19 +458,24 @@ function calcularCliente(cliente) {
 }
 
 const DIAS_SEG_SAB = [1, 2, 3, 4, 5, 6];
+const DIAS_SEG_SEX = [1, 2, 3, 4, 5];
+// juro total (%) do juro diário: % ao dia × dias de cobrança, com 2 casas (como o banco guarda)
+const jurosTotalDiario = (taxaDia, n) => Math.round(taxaDia * n * 100) / 100;
 
 function novoEmprestimoForm() {
   const hoje = hojeISO();
   return {
-    tipo: "parcelado", // parcelado | unico
+    tipo: "diario", // diario | unico (parcelado só existe em empréstimos antigos)
     valor: "",
     taxaJuros: "30",
     prazoDias: "30",
     dataEmprestimo: hoje,
     garantia: "",
     valorParcela: "",
-    qtdParcelas: "30",
-    diasCobranca: DIAS_SEG_SAB,
+    taxaDia: "", // juro diário: % por dia de cobrança
+    primeiraParcela: "", // parcelado mensal: vazio = 1 mês depois do empréstimo
+    qtdParcelas: "30", // no juro diário: quantos dias de cobrança somam juro
+    diasCobranca: DIAS_SEG_SEX,
     pularFeriados: true,
     primeiraCobranca: "",
     primeiraManual: false, // se false, a 1ª cobrança é o próximo dia de cobrança depois do empréstimo
@@ -340,6 +519,23 @@ function validarEmprestimo(f, editando) {
       if (!(n > 0 && n <= 400)) falta.push("quantidade de parcelas (1 a 400)");
       else if (f.diasCobranca?.length && datasDoForm(f).datas.length !== n) falta.push("datas das parcelas");
     }
+  } else if (f.tipo === "pagdiario") {
+    const n = parseInt(f.qtdParcelas || "0", 10);
+    if (!(parseFloat(f.taxaJuros) >= 0)) falta.push("juros total");
+    if (!(n > 0 && n <= 400)) falta.push("quantas vezes (1 a 400)");
+    if (!f.diasCobranca?.length) falta.push("dias de cobrança");
+    else if (n > 0 && n <= 400 && datasJurosDiario(f.dataEmprestimo, f.diasCobranca, f.pularFeriados, n).length !== n) falta.push("dias de cobrança");
+  } else if (f.tipo === "mensal") {
+    const n = parseInt(f.qtdParcelas || "0", 10);
+    if (!(parseFloat(f.taxaJuros) >= 0)) falta.push("juros ao mês");
+    if (!editando && !(n > 0 && n <= 120)) falta.push("quantidade de parcelas (1 a 120)");
+  } else if (f.tipo === "diario") {
+    const taxaDia = parseFloat(f.taxaDia);
+    const n = parseInt(f.qtdParcelas || "0", 10);
+    if (!(taxaDia > 0)) falta.push("juros por dia");
+    if (!(n > 0 && n <= 400)) falta.push("quantos dias (1 a 400)");
+    if (!f.diasCobranca?.length) falta.push("dias que contam juro");
+    else if (taxaDia > 0 && n > 0 && n <= 400 && datasJurosDiario(f.dataEmprestimo, f.diasCobranca, f.pularFeriados, n).length !== n) falta.push("dias que contam juro");
   } else {
     if (!(parseFloat(f.taxaJuros) >= 0)) falta.push("juros");
     if (!(parseInt(f.prazoDias || "0", 10) > 0)) falta.push("prazo");
@@ -347,13 +543,15 @@ function validarEmprestimo(f, editando) {
   return falta;
 }
 
-const novoClienteForm = () => ({ nome: "", telefone: "", observacoes: "", ...novoEmprestimoForm() });
+const novoClienteForm = () => ({ nome: "", telefone: "", cpf: "", endereco: "", observacoes: "", ...novoEmprestimoForm() });
 
 function fromRow(row, parcelasPorEmprestimo = {}) {
   return {
     id: row.id,
     nome: row.nome,
     telefone: row.telefone || "",
+    cpf: formatCpf(row.cpf),
+    endereco: row.endereco || "",
     observacoes: row.observacoes || "",
     emprestimos: (row.emprestimos || [])
       .map((l) => ({
@@ -363,7 +561,12 @@ function fromRow(row, parcelasPorEmprestimo = {}) {
         prazoDias: l.prazo_dias,
         dataEmprestimo: l.data_emprestimo,
         garantia: l.garantia || "",
-        parcelado: Array.isArray(l.dias_cobranca),
+        jurosDiario: l.juros_diario === true,
+        parcelasMensais: l.parcelas_mensais === true,
+        taxaDia: l.taxa_dia == null ? 0 : Number(l.taxa_dia),
+        pagamentoDiario: l.valor_diario != null,
+        valorDiario: l.valor_diario == null ? 0 : Number(l.valor_diario),
+        parcelado: (Array.isArray(l.dias_cobranca) && l.juros_diario !== true && l.valor_diario == null) || l.parcelas_mensais === true,
         diasCobranca: l.dias_cobranca || [],
         pularFeriados: l.pular_feriados !== false,
         parcelas: (parcelasPorEmprestimo[l.id] || [])
@@ -620,6 +823,204 @@ function AppInner() {
   const user = session?.user || null;
   const userId = user?.id || null;
 
+  // assinatura: teste grátis / ativa / liberada. Falha ao ler = não trava a tela
+  // (o bloqueio de verdade é feito pelo banco)
+  const [assinatura, setAssinatura] = useState(null);
+  const [assinando, setAssinando] = useState(false);
+  const [erroAssinatura, setErroAssinatura] = useState("");
+  const carregarAssinatura = useCallback(async () => {
+    if (!userId) { setAssinatura(null); return; }
+    const { data, error: errA } = await supabase.from("assinaturas").select("status, plano, valido_ate, asaas_customer_id, asaas_subscription_id").eq("user_id", userId).maybeSingle();
+    if (!errA) setAssinatura(data || null);
+  }, [userId]);
+  const assinaturaRef = useRef(null);
+  useEffect(() => { assinaturaRef.current = assinatura; }, [assinatura]);
+  const [msgPagamento, setMsgPagamento] = useState("");
+  // pergunta ao servidor (que pergunta ao Asaas) se já foi pago; depois relê a assinatura
+  const atualizarAssinatura = useCallback(async () => {
+    try {
+      const a = assinaturaRef.current;
+      if (a?.asaas_subscription_id && a.status !== "liberada") {
+        const { data } = await supabase.auth.getSession();
+        const r = await fetch("/api/verificar-pagamento", { method: "POST", headers: { Authorization: `Bearer ${data.session?.access_token || ""}` } });
+        const j = await r.json().catch(() => null);
+        if (r.ok && j?.mudou && j.status === "ativa") {
+          setMsgPagamento("Pagamento confirmado! Seu plano está ativo. Obrigado!");
+          setTimeout(() => setMsgPagamento(""), 8000);
+        }
+      }
+    } catch {
+      // sem internet ou sem o servidor: só relê o que já está no banco
+    }
+    await carregarAssinatura();
+  }, [carregarAssinatura]);
+  useEffect(() => {
+    carregarAssinatura();
+    // ao voltar da página de pagamento, confere sozinho se já foi pago
+    const aoVoltar = () => { if (document.visibilityState === "visible") atualizarAssinatura(); };
+    document.addEventListener("visibilitychange", aoVoltar);
+    return () => document.removeEventListener("visibilitychange", aoVoltar);
+  }, [carregarAssinatura, atualizarAssinatura]);
+  // planos e preços em vigor (o servidor manda; se não der, usa os padrões)
+  const [planos, setPlanos] = useState(PLANOS_PADRAO);
+  useEffect(() => {
+    fetch("/api/planos")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => { if (Array.isArray(j?.planos) && j.planos.length) setPlanos(j.planos); })
+      .catch(() => {});
+  }, []);
+  const infoPlano = avaliarPlano(assinatura, planos, clients.length);
+  const [showPlanos, setShowPlanos] = useState(null); // null | { motivo }
+  const [consulta, setConsulta] = useState(false); // acima do limite: só consulta
+  const [pedirDoc, setPedirDoc] = useState(null); // null | { plano }
+  const [formaPag, setFormaPag] = useState("PIX"); // PIX | CREDIT_CARD | BOLETO
+  const [pixPagamento, setPixPagamento] = useState(null); // null | { pix, url, plano }
+  const [confirmando, setConfirmando] = useState(false); // voltou do pagamento: conferindo
+  const [formaModal, setFormaModal] = useState(null); // null | { plano }: "como você quer pagar?" de um plano já escolhido
+  const executarAssinatura = async (cpfCnpj, plano, forma = formaPag) => {
+    setAssinando(true);
+    setErroAssinatura("");
+    try {
+      const j = await iniciarAssinatura(cpfCnpj, plano, forma);
+      setFormaModal(null);
+      if (j.pix) {
+        // a assinatura acabou de ser criada: relê para o app já saber o número dela e conferir o pagamento sozinho
+        await carregarAssinatura();
+        setShowPlanos(null);
+        setPixPagamento({ pix: j.pix, url: j.url, plano });
+      }
+      if (j.trocouPlano) {
+        setShowPlanos(null);
+        setMsgPagamento("Plano alterado! O novo valor vale a partir da próxima cobrança.");
+        await carregarAssinatura();
+        // havia um backup esperando por mais espaço: sobe agora, tudo de uma vez
+        const arquivo = restauracaoPendente.current;
+        restauracaoPendente.current = null;
+        if (arquivo) {
+          setMsgPagamento("Plano alterado! Restaurando o backup…");
+          const r = await restaurarBackup(arquivo, true);
+          setMsgPagamento(r.ok ? `Plano alterado! ${r.ok}` : r.erro);
+        }
+        setTimeout(() => setMsgPagamento(""), 10000);
+      }
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      console.error("AGIOPAY — erro ao abrir o pagamento:", e);
+      setErroAssinatura(e.amigavel ? e.message : "O pagamento ainda não está disponível. Tente de novo mais tarde.");
+    }
+    setAssinando(false);
+  };
+  // quem ainda não tem cadastro no Asaas precisa informar CPF ou CNPJ (o Asaas exige pra cobrar)
+  const escolherPlano = (plano) => {
+    setErroAssinatura("");
+    if (assinatura?.asaas_customer_id) executarAssinatura("", plano);
+    else setPedirDoc({ plano });
+  };
+  // voltou da página de pagamento do Asaas (?pagamento=ok): confirma sozinho, sem precisar de botão
+  useEffect(() => {
+    if (!userId) return;
+    try {
+      const q = new URLSearchParams(window.location.search);
+      if (q.get("pagamento") === "ok") {
+        q.delete("pagamento");
+        window.history.replaceState(null, "", window.location.pathname + (q.toString() ? `?${q}` : "") + window.location.hash);
+        setConfirmando(true);
+      }
+    } catch { /* sem histórico: tudo bem */ }
+  }, [userId]);
+  useEffect(() => {
+    if (!confirmando && !pixPagamento) return undefined;
+    let n = 0;
+    const id = setInterval(async () => {
+      n += 1;
+      await atualizarAssinatura();
+      if (n >= 20) {
+        clearInterval(id);
+        if (confirmando) {
+          setConfirmando(false);
+          setMsgPagamento("Ainda não recebemos a confirmação do pagamento. PIX e cartão costumam confirmar em segundos; boleto pode levar até 1 dia útil. Você pode tocar em “Já paguei, atualizar” depois.");
+        }
+      }
+    }, 3500);
+    return () => clearInterval(id);
+  }, [confirmando, pixPagamento, atualizarAssinatura]);
+  // pagou: fecha o PIX e avisa
+  const eraPagante = useRef(false);
+  useEffect(() => {
+    if (infoPlano.pagante && !eraPagante.current && (confirmando || pixPagamento)) {
+      setConfirmando(false);
+      setPixPagamento(null);
+      setMsgPagamento("Pagamento confirmado! Seu plano está ativo. Obrigado!");
+      setTimeout(() => setMsgPagamento(""), 10000);
+    }
+    eraPagante.current = infoPlano.pagante;
+  }, [infoPlano.pagante, confirmando, pixPagamento]);
+  // escolheu um plano e ainda não pagou (ou o pagamento atrasou): fica um aviso à vista, sem esconder nada
+  const pagamentoPendente = !!assinatura?.plano && !!assinatura?.asaas_subscription_id && (assinatura.status === "gratis" || assinatura.status === "atrasada");
+  const modaisPlano = (
+    <>
+      {pixPagamento && <PixModal info={pixPagamento} planos={planos} onClose={() => setPixPagamento(null)} onTrocar={() => { setErroAssinatura(""); setFormaModal({ plano: pixPagamento.plano }); setPixPagamento(null); }} />}
+      {formaModal && <FormaPagamentoModal plano={planos.find((x) => x.id === formaModal.plano)} busy={assinando} erro={erroAssinatura} onEscolher={(forma) => { setFormaPag(forma); executarAssinatura("", formaModal.plano, forma); }} onClose={() => setFormaModal(null)} />}
+      {showPlanos && <EscolherPlano planos={planos} info={infoPlano} forma={formaPag} onForma={setFormaPag} motivo={showPlanos.motivo} sugestao={showPlanos.sugestao} busy={assinando} erro={erroAssinatura} onEscolher={escolherPlano} onClose={() => { restauracaoPendente.current = null; setShowPlanos(null); }} />}
+      {pedirDoc && <PedirDocumento busy={assinando} onCancelar={() => setPedirDoc(null)} onConfirmar={(d) => { const pl = pedirDoc.plano; setPedirDoc(null); executarAssinatura(d, pl); }} />}
+    </>
+  );
+  // só consulta: dá para pedir reembolso? até quando o plano vale?
+  const previaCancelamento = async () => {
+    try {
+      return { dados: await cancelarAssinaturaServidor("previa") };
+    } catch (e) {
+      return { erro: e.amigavel ? e.message : "Não deu para consultar agora. Tente de novo." };
+    }
+  };
+  const cancelarPlano = async (modo) => {
+    try {
+      const j = await cancelarAssinaturaServidor(modo);
+      await carregarAssinatura();
+      if (j.reembolsado) return { ok: `Assinatura cancelada e reembolso de ${fmt(j.valor)} pedido ao Asaas. O valor volta para a forma de pagamento que você usou (PIX costuma ser rápido; cartão depende do banco). Você voltou ao plano Grátis.` };
+      if (j.reembolsoFalhou) return { erro: `A assinatura foi cancelada e você continua com o plano até ${j.validoAte ? dataBR(j.validoAte) : "o fim do período"}, mas não conseguimos fazer o reembolso automático agora. Seu pedido ficou registrado para o AGIOPAY resolver.` };
+      return { ok: j.validoAte ? `Assinatura cancelada. Você continua com o plano até ${dataBR(j.validoAte)} e não será mais cobrado.` : "Assinatura cancelada. Você não será mais cobrado e voltou ao plano Grátis." };
+    } catch (e) {
+      // eslint-disable-next-line no-console
+      console.error("AGIOPAY — erro ao cancelar a assinatura:", e);
+      return { erro: e.amigavel ? e.message : "Não deu para cancelar agora. Nada foi alterado. Tente de novo." };
+    }
+  };
+  // exclui a conta e todos os dados (a pessoa já digitou EXCLUIR)
+  const excluirContaApp = async () => {
+    try {
+      const { data } = await supabase.auth.getSession();
+      const r = await fetch("/api/excluir-conta", { method: "POST", headers: { Authorization: `Bearer ${data.session?.access_token || ""}`, "Content-Type": "application/json" }, body: JSON.stringify({ confirmar: "EXCLUIR" }) });
+      const j = await r.json().catch(() => ({}));
+      if (!r.ok) return { erro: j.erro || "Não deu para excluir agora. Seus dados continuam como estavam." };
+      try { sessionStorage.setItem("agiopay_conta_excluida", "1"); } catch { /* sem armazenamento: só não mostra o aviso */ }
+      await supabase.auth.signOut();
+      window.location.replace(window.location.pathname);
+      return { ok: true };
+    } catch {
+      return { erro: "Sem conexão. Seus dados continuam como estavam. Tente de novo." };
+    }
+  };
+  // backup ou planilha que não cabe no plano: abre a escolha de plano já com a sugestão
+  const restauracaoPendente = useRef(null);
+  const conferirLimite = (novos, origem) => {
+    if (!infoPlano.conhecida || infoPlano.limite == null) return true;
+    const total = infoPlano.usados + novos;
+    if (total <= infoPlano.limite) return true;
+    setErroAssinatura("");
+    setShowPlanos({ sugestao: { novos, total, origem } });
+    return false;
+  };
+  // no limite do plano, "Novo cliente" abre a escolha de plano em vez do formulário
+  const abrirNovoCliente = () => {
+    if (infoPlano.conhecida && infoPlano.limite != null && infoPlano.usados >= infoPlano.limite) {
+      setErroAssinatura("");
+      setShowPlanos({ motivo: `Você chegou ao limite de ${infoPlano.limite} clientes do plano ${infoPlano.plano.nome}. Escolha um plano maior para cadastrar mais.` });
+      return;
+    }
+    setShowAdd(true);
+  };
+
   const salvarPreset = async (taxaJuros, prazoDias) => {
     const jaExiste = taxaPresets.some((p) => p.taxaJuros === taxaJuros && p.prazoDias === prazoDias);
     if (jaExiste) return;
@@ -655,6 +1056,8 @@ function AppInner() {
     if (msg.includes("emprestimos_prazo_positivo")) return "O prazo precisa ser maior que zero dias.";
     if (msg.includes("pagamentos_valor_positivo")) return "O valor do pagamento precisa ser maior que zero.";
     if (msg.includes("clientes_nome_nao_vazio")) return "O nome do cliente não pode ficar vazio.";
+    if (msg.includes("limite_clientes")) return "Você chegou ao limite de clientes do seu plano. Escolha um plano maior em Minha conta para cadastrar mais.";
+    if (msg.includes("row-level security")) return "Seu plano não permite alterar dados agora (limite de clientes ou assinatura em atraso). Veja seu plano em Minha conta.";
     return null;
   };
 
@@ -823,6 +1226,70 @@ function AppInner() {
   // devolve true se deu certo
   const inserirEmprestimo = async (clienteId, data) => {
     const valor = parseFloat(data.valor);
+    if (data.tipo === "pagdiario") {
+      const n = parseInt(data.qtdParcelas, 10);
+      const { parcela } = parcelaDiaria(valor, parseFloat(data.taxaJuros), n);
+      const { error: err } = await supabase.from("emprestimos").insert({
+        user_id: user.id,
+        cliente_id: clienteId,
+        valor,
+        taxa_juros: parseFloat(data.taxaJuros),
+        prazo_dias: n,
+        data_emprestimo: data.dataEmprestimo,
+        garantia: data.garantia || null,
+        dias_cobranca: data.diasCobranca,
+        pular_feriados: data.pularFeriados,
+        valor_diario: parcela,
+      });
+      if (err) { flashError("salvar o empréstimo", err); return false; }
+      return true;
+    }
+    if (data.tipo === "mensal") {
+      const n = parseInt(data.qtdParcelas || "0", 10);
+      const primeira = data.primeiraParcela || addMeses(data.dataEmprestimo, 1);
+      const c = calcularParcelasMensais({ valor, taxaMensal: parseFloat(data.taxaJuros), n, primeira });
+      const { data: emp, error: err } = await supabase
+        .from("emprestimos")
+        .insert({
+          user_id: user.id,
+          cliente_id: clienteId,
+          valor,
+          taxa_juros: parseFloat(data.taxaJuros),
+          prazo_dias: Math.max(1, diasEntreISO(data.dataEmprestimo, c.datas[c.datas.length - 1])),
+          data_emprestimo: data.dataEmprestimo,
+          garantia: data.garantia || null,
+          parcelas_mensais: true,
+        })
+        .select()
+        .single();
+      if (err) { flashError("salvar o empréstimo", err); return false; }
+      const { error: errP } = await supabase.from("parcelas").insert(
+        c.datas.map((d, i) => ({ user_id: user.id, emprestimo_id: emp.id, vencimento: d, valor: c.valores[i] }))
+      );
+      if (errP) {
+        await supabase.from("emprestimos").delete().eq("id", emp.id);
+        flashError("gerar as parcelas", errP);
+        return false;
+      }
+      return true;
+    }
+    if (data.tipo === "diario") {
+      const { error: err } = await supabase.from("emprestimos").insert({
+        user_id: user.id,
+        cliente_id: clienteId,
+        valor,
+        taxa_juros: jurosTotalDiario(parseFloat(data.taxaDia), parseInt(data.qtdParcelas, 10)),
+        taxa_dia: parseFloat(data.taxaDia),
+        prazo_dias: parseInt(data.qtdParcelas, 10),
+        data_emprestimo: data.dataEmprestimo,
+        garantia: data.garantia || null,
+        dias_cobranca: data.diasCobranca,
+        pular_feriados: data.pularFeriados,
+        juros_diario: true,
+      });
+      if (err) { flashError("salvar o empréstimo", err); return false; }
+      return true;
+    }
     if (data.tipo !== "parcelado") {
       const { error: err } = await supabase.from("emprestimos").insert({
         user_id: user.id,
@@ -878,7 +1345,7 @@ function AppInner() {
   const addClientWithLoan = async (data) => {
     const { data: cliente, error: err1 } = await supabase
       .from("clientes")
-      .insert({ user_id: user.id, nome: data.nome, telefone: data.telefone || null, observacoes: data.observacoes || null })
+      .insert({ user_id: user.id, nome: data.nome, telefone: data.telefone || null, cpf: cpfDigits(data.cpf) || null, endereco: data.endereco?.trim() || null, observacoes: data.observacoes || null })
       .select()
       .single();
     if (err1) return flashError("salvar o cliente", err1);
@@ -901,6 +1368,21 @@ function AppInner() {
     };
     if (data.tipo === "parcelado") {
       // nos parcelados, datas e valores das parcelas são editados parcela por parcela
+      update.dias_cobranca = data.diasCobranca;
+      update.pular_feriados = data.pularFeriados;
+    } else if (data.tipo === "mensal") {
+      // parcelas já foram geradas: valor e data de cada uma se editam parcela por parcela
+    } else if (data.tipo === "pagdiario") {
+      const n = parseInt(data.qtdParcelas, 10);
+      update.taxa_juros = parseFloat(data.taxaJuros);
+      update.prazo_dias = n;
+      update.valor_diario = parcelaDiaria(parseFloat(data.valor), parseFloat(data.taxaJuros), n).parcela;
+      update.dias_cobranca = data.diasCobranca;
+      update.pular_feriados = data.pularFeriados;
+    } else if (data.tipo === "diario") {
+      update.taxa_juros = jurosTotalDiario(parseFloat(data.taxaDia), parseInt(data.qtdParcelas, 10));
+      update.taxa_dia = parseFloat(data.taxaDia);
+      update.prazo_dias = parseInt(data.qtdParcelas, 10);
       update.dias_cobranca = data.diasCobranca;
       update.pular_feriados = data.pularFeriados;
     } else {
@@ -966,7 +1448,7 @@ function AppInner() {
   const editClient = async (id, data) => {
     const { error: err } = await supabase
       .from("clientes")
-      .update({ nome: data.nome, telefone: data.telefone || null, observacoes: data.observacoes || null })
+      .update({ nome: data.nome, telefone: data.telefone || null, cpf: cpfDigits(data.cpf) || null, endereco: data.endereco?.trim() || null, observacoes: data.observacoes || null })
       .eq("id", id);
     if (err) return flashError("editar o cliente", err);
     loadClients();
@@ -1031,7 +1513,7 @@ function AppInner() {
   // recoloca no banco tudo que está no arquivo de backup. Não apaga nada:
   // o que existe hoje e não está no arquivo continua; o que tem o mesmo id
   // volta a ficar como estava no backup.
-  const restaurarBackup = async (file) => {
+  const restaurarBackup = async (file, jaConferido = false) => {
     let b;
     try {
       b = JSON.parse(await file.text());
@@ -1040,6 +1522,15 @@ function AppInner() {
     }
     if (b?.app !== "AGIOPAY" || b?.tipo !== "backup" || !Array.isArray(b.clientes)) {
       return { erro: "Esse arquivo não é um backup do AGIOPAY." };
+    }
+    if (!jaConferido) {
+      // clientes do arquivo que ainda não existem aqui (os que já existem só são atualizados)
+      const jaTenho = new Set(clients.map((c) => c.id));
+      const novos = b.clientes.filter((c) => !jaTenho.has(c.id)).length;
+      if (!conferirLimite(novos, "backup")) {
+        restauracaoPendente.current = file;
+        return { erro: "Nada foi restaurado: o backup não cabe no seu plano. Escolha um plano maior na tela que abriu." };
+      }
     }
     setBackupBusy(true);
     const etapas = [["clientes", b.clientes], ["emprestimos", b.emprestimos], ["parcelas", b.parcelas], ["pagamentos", b.pagamentos]];
@@ -1107,7 +1598,9 @@ function AppInner() {
     const itens = [];
     enriched.forEach((c) => {
       c.calc.abertos.forEach((l) => {
-        itens.push({ clienteNome: c.nome, clienteId: c.id, loanId: l.id, vencimento: l.calc.vencimento, saldo: l.calc.saldo, atrasado: l.calc.atrasado, diasAtraso: l.calc.diasAtraso });
+        const pd = l.calc.pagamentoDiario;
+        const venc = pd ? parseISO(l.calc.atrasado ? l.calc.desdeAtraso : l.calc.proximaCobranca || l.calc.ultimaData) : l.calc.vencimento;
+        itens.push({ clienteNome: c.nome, clienteId: c.id, loanId: l.id, vencimento: venc, saldo: pd ? (l.calc.atrasado ? l.calc.cobrarHoje : l.calc.valorProxima) : l.calc.saldo, atrasado: l.calc.atrasado, diasAtraso: l.calc.diasAtraso });
       });
     });
     return itens.sort((a, b) => a.vencimento - b.vencimento);
@@ -1146,6 +1639,18 @@ function AppInner() {
               valor: l.calc.atrasadas.reduce((s, p) => s + p.restante, 0),
               desde: l.calc.atrasadas[0].vencimento,
             });
+          }
+        } else if (l.calc.pagamentoDiario) {
+          const cd = l.calc;
+          const previsto = cd.cobrarHoje + pagoHoje;
+          if (cd.ehDiaDeCobranca && (previsto > 0.01 || pagoHoje > 0)) {
+            itens.push({
+              key: l.id, cliente: c, loan: l, parcela: null,
+              rotulo: cd.diaAtual >= cd.diasPrevistos ? "último dia: quitar" : `diária ${cd.diaAtual}/${cd.diasPrevistos}`,
+              previsto, recebido: pagoHoje,
+            });
+          } else if (cd.atrasado) {
+            atrasados.push({ key: l.id, cliente: c, loan: l, qtd: null, valor: cd.cobrarHoje, desde: cd.desdeAtraso });
           }
         } else {
           if (isoLocal(l.calc.vencimento) === hoje && (l.calc.saldo > 0.01 || pagoHoje > 0)) {
@@ -1284,6 +1789,20 @@ function AppInner() {
         return;
       }
 
+      // quantas linhas viram cliente (mesma regra do laço abaixo)
+      let validas = 0;
+      for (let i = 1; i < linhas.length; i++) {
+        const r = linhas[i];
+        const v = parseFloat((r[iValor] || "").replace(",", "."));
+        const t = parseFloat((r[iTaxa] || "").replace(",", "."));
+        if ((r[iNome] || "").trim() && v > 0 && t >= 0 && parseDataBr(r[iData])) validas++;
+      }
+      if (!conferirLimite(validas, "planilha")) {
+        setImportMsg({ tipo: "erro", texto: "Nada foi importado: a planilha não cabe no seu plano. Escolha um plano maior na tela que abriu e importe de novo." });
+        setImporting(false);
+        return;
+      }
+
       let sucesso = 0;
       const erros = [];
       for (let i = 1; i < linhas.length; i++) {
@@ -1343,7 +1862,7 @@ function AppInner() {
   }
 
   if (!user) {
-    return <AuthScreen />;
+    return <Publico />;
   }
 
   if (recoveryMode) {
@@ -1362,6 +1881,22 @@ function AppInner() {
     );
   }
 
+  if (infoPlano.conhecida && infoPlano.excedeu && !consulta) {
+    return (
+      <PaywallScreen
+        info={infoPlano}
+        email={user.email}
+        onVerPlanos={() => setShowPlanos({})}
+        onConsulta={() => setConsulta(true)}
+        onAtualizar={atualizarAssinatura}
+        onBackup={baixarBackup}
+        backupBusy={backupBusy}
+        onSair={() => supabase.auth.signOut()}
+        extra={modaisPlano}
+      />
+    );
+  }
+
   if (printMode) {
     return <PrintReport mode={printMode} allClients={enriched} userNome={nomeUsuario} onClose={() => setPrintMode(null)} />;
   }
@@ -1374,7 +1909,7 @@ function AppInner() {
   const irPara = (key) => { setView(key); setSelectedId(null); setShowNotif(false); window.scrollTo({ top: 0 }); };
   const sino = (
     <div className="relative">
-      <button onClick={() => setShowNotif((s) => !s)} title="Notificações" aria-label="Notificações" style={{ ...CARD, color: T.textInk }} className="flex items-center justify-center rounded-full w-10 h-10 active:scale-95 transition-transform relative">
+      <button onClick={() => setShowNotif((s) => !s)} title="Notificações" aria-label="Notificações" style={{ ...CARD, color: T.textInk }} className="flex items-center justify-center rounded-full w-9 h-9 min-[360px]:w-10 min-[360px]:h-10 active:scale-95 transition-transform relative">
         <Bell size={17} />
         {notifItens.length > 0 && (
           <span style={{ background: T.red, color: T.onColor, boxShadow: `0 0 0 2px ${T.ink}` }} className="absolute -top-1 -right-1 min-w-[18px] h-[18px] rounded-full text-[10px] font-semibold flex items-center justify-center px-1">
@@ -1399,7 +1934,7 @@ function AppInner() {
       <aside style={{ background: T.nav }} className="hidden lg:flex fixed inset-y-0 left-0 w-64 flex-col px-4 py-6 z-30">
         <div className="px-2"><Logo escuro /></div>
 
-        <button onClick={() => setShowAdd(true)} style={{ background: T.gold, color: T.onColor }} className="mt-7 flex items-center justify-center gap-2 rounded-xl py-2.5 text-sm font-semibold hover:brightness-110 active:scale-[0.98] transition">
+        <button onClick={abrirNovoCliente} style={{ background: T.gold, color: T.onColor }} className="mt-7 flex items-center justify-center gap-2 rounded-xl py-2.5 text-sm font-semibold hover:brightness-110 active:scale-[0.98] transition">
           <Plus size={17} strokeWidth={2.5} /> Novo cliente
         </button>
 
@@ -1425,7 +1960,18 @@ function AppInner() {
         </nav>
 
         <div className="mt-auto space-y-1">
-          <p style={{ color: T.navMuted }} className="px-3 pb-1 text-[11px] uppercase tracking-wider font-semibold">Exportar</p>
+          <p style={{ color: T.navMuted }} className="px-3 pb-1 text-[11px] uppercase tracking-wider font-semibold">Minha conta</p>
+          {infoPlano.conhecida && (
+            <button onClick={() => setShowPlanos({})} style={{ color: T.navMuted }} className="w-full flex items-center gap-3 rounded-xl px-3 py-2 text-sm hover:text-white transition-colors">
+              <Wallet size={17} /> Meu plano
+              <span className="ml-auto text-xs">{infoPlano.limite != null ? `${infoPlano.usados}/${infoPlano.limite}` : "ilimitado"}</span>
+            </button>
+          )}
+          <button onClick={() => setShowAccount(true)} style={{ color: diasSemBackup >= 7 && clients.length > 0 ? T.navAccent : T.navMuted }} className="w-full flex items-center gap-3 rounded-xl px-3 py-2 text-sm hover:text-white transition-colors">
+            <HardDriveDownload size={17} /> Backup
+            <span className="ml-auto text-xs">{diasSemBackup === Infinity ? "nunca" : diasSemBackup === 0 ? "hoje" : `${diasSemBackup}d`}</span>
+          </button>
+          <p style={{ color: T.navMuted }} className="px-3 pt-3 pb-1 text-[11px] uppercase tracking-wider font-semibold">Exportar</p>
           <button onClick={exportarCSV} style={{ color: T.navMuted }} className="w-full flex items-center gap-3 rounded-xl px-3 py-2 text-sm hover:text-white transition-colors">
             <Sheet size={17} /> Planilha (CSV)
           </button>
@@ -1451,22 +1997,22 @@ function AppInner() {
       <div className="lg:pl-64">
         {/* ---- topo ---- */}
         <header style={{ background: T.ink, borderBottom: `1px solid ${T.line}`, paddingTop: "env(safe-area-inset-top)" }} className="sticky top-0 z-40">
-          <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+          <div className="max-w-6xl mx-auto px-3 min-[360px]:px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-2 min-[360px]:gap-3">
             <div className="lg:hidden"><Logo /></div>
             <div className="hidden lg:block min-w-0">
               <h1 style={{ fontFamily: FONT_DISPLAY, color: T.textInk }} className="text-xl font-bold tracking-tight truncate">{tituloTela}</h1>
               <p style={{ color: T.muted }} className="text-xs first-letter:uppercase">{new Date().toLocaleDateString("pt-BR", { weekday: "long", day: "numeric", month: "long" })}</p>
             </div>
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex items-center gap-1.5 min-[360px]:gap-2 shrink-0">
               {sino}
-              <button onClick={() => setShowAdd(true)} title="Novo cliente" aria-label="Novo cliente" style={{ background: T.gold, color: T.onColor }} className="lg:hidden flex items-center justify-center gap-1.5 rounded-full h-10 w-10 sm:w-auto sm:px-4 text-sm font-semibold active:scale-95 transition-transform">
+              <button onClick={abrirNovoCliente} title="Novo cliente" aria-label="Novo cliente" style={{ background: T.gold, color: T.onColor }} className="lg:hidden flex items-center justify-center gap-1.5 rounded-full h-9 w-9 min-[360px]:h-10 min-[360px]:w-10 sm:w-auto sm:px-4 text-sm font-semibold active:scale-95 transition-transform">
                 <Plus size={17} strokeWidth={2.5} />
                 <span className="hidden sm:inline">Cliente</span>
               </button>
               <button onClick={() => setShowAccount(true)} title="Minha conta" aria-label="Minha conta" className="lg:hidden rounded-full active:scale-95 transition-transform">
                 <Avatar nome={nomeUsuario || user.email} claro />
               </button>
-              <button onClick={() => sair()} title="Sair" aria-label="Sair" style={{ ...CARD, color: T.muted }} className="lg:hidden flex items-center justify-center rounded-full w-10 h-10 active:scale-95 transition-transform">
+              <button onClick={() => sair()} title="Sair" aria-label="Sair" style={{ ...CARD, color: T.muted }} className="lg:hidden flex items-center justify-center rounded-full w-9 h-9 min-[360px]:w-10 min-[360px]:h-10 active:scale-95 transition-transform">
                 <LogOut size={16} />
               </button>
             </div>
@@ -1474,6 +2020,19 @@ function AppInner() {
         </header>
 
         <main className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 pt-5 sm:pt-6 lg:pt-8 pb-28 lg:pb-12">
+        {msgPagamento && <div style={{ background: T.goldTint, color: T.textPaper, border: "1px solid #BFE3DE" }} className="rounded-xl px-4 py-3 text-sm mb-4">{msgPagamento}</div>}
+        {confirmando && <div style={{ background: T.goldTint, color: T.textPaper, border: "1px solid #BFE3DE" }} className="rounded-xl px-4 py-3 text-sm mb-4">Confirmando o seu pagamento… isso leva alguns segundos.</div>}
+        {pagamentoPendente && !confirmando && (
+          <div style={{ background: T.amberTint, color: T.textPaper, border: "1px solid #F3D9B1" }} className="rounded-xl px-4 py-3 text-sm mb-4 flex flex-wrap items-center justify-between gap-2">
+            <span>{assinatura.status === "atrasada" ? "Pagamento em atraso" : "Falta pagar"} do plano <b>{(planos.find((x) => x.id === assinatura.plano) || {}).nome || assinatura.plano}</b>.</span>
+            <span className="flex flex-wrap items-center gap-x-3">
+              <button onClick={() => { setErroAssinatura(""); setFormaModal({ plano: assinatura.plano }); }} style={{ background: T.gold, color: T.onColor }} className="rounded-full px-4 py-2.5 text-xs font-medium">Pagar agora</button>
+              <button onClick={atualizarAssinatura} style={{ color: T.goldSoft }} className="text-xs font-semibold underline py-2.5">Já paguei, atualizar</button>
+            </span>
+          </div>
+        )}
+        <AvisoPlano info={infoPlano} onVerPlanos={() => setShowPlanos({})} />
+        {erroAssinatura && <p style={{ color: T.red }} className="text-xs mb-3">{erroAssinatura}</p>}
         <StatusConexao online={online} pendentes={fila.length} sincronizando={sincronizando} copiaDe={copiaDe} onEnviar={async () => { if (await sincronizar()) loadClients(); }} />
 
         {faltaMigracao.length > 0 && (
@@ -1505,18 +2064,6 @@ function AppInner() {
           />
         ) : (
           <>
-            {view === "hoje" && clients.length > 0 && diasSemBackup !== null && diasSemBackup >= 7 && (
-              <div style={{ background: T.amberTint, color: T.textPaper, border: "1px solid #F3D9B1" }} className="rounded-xl px-4 py-3 text-sm mb-4 flex flex-wrap items-center justify-between gap-2">
-                <span className="flex items-center gap-2">
-                  <HardDriveDownload size={15} style={{ color: T.amber }} className="shrink-0" />
-                  {diasSemBackup === Infinity ? "Você ainda não fez nenhum backup." : `Seu último backup foi há ${diasSemBackup} dias.`}
-                </span>
-                <button onClick={baixarBackup} disabled={!online || backupBusy} style={{ background: T.gold, color: T.onColor }} className="rounded-full px-3 py-1 text-xs font-medium disabled:opacity-50">
-                  {backupBusy ? "Gerando…" : "Baixar backup agora"}
-                </button>
-              </div>
-            )}
-
             {view === "hoje" && (
               <Hoje
                 dados={hojeDados}
@@ -1525,11 +2072,14 @@ function AppInner() {
                 onCancelarBaixa={cancelarBaixa}
               />
             )}
+            {view === "hoje" && (
+              <SuaConta info={infoPlano} clientes={clients.length} diasSemBackup={diasSemBackup} online={online} backupBusy={backupBusy} onBackup={baixarBackup} onConta={() => setShowAccount(true)} onPlanos={() => setShowPlanos({})} />
+            )}
 
             {view === "caixa" && <Caixa clients={enriched} onAbrirCliente={(clienteId) => setSelectedId(clienteId)} />}
 
             {view === "dashboard" && (
-              <Dashboard totals={totals} count={clients.length} atrasadosList={atrasadosList} evolucao={buildEvolucaoMensal(clients)} onVerClientes={() => setView("clientes")} onAddClient={() => setShowAdd(true)} nomeUsuario={nomeUsuario} />
+              <Dashboard totals={totals} count={clients.length} atrasadosList={atrasadosList} evolucao={buildEvolucaoMensal(clients)} onVerClientes={() => setView("clientes")} onAddClient={abrirNovoCliente} nomeUsuario={nomeUsuario} />
             )}
 
             {view === "clientes" && (
@@ -1585,7 +2135,7 @@ function AppInner() {
                       onChange={(e) => { if (e.target.files?.[0]) importarCSV(e.target.files[0]); e.target.value = ""; }}
                     />
                   </label>
-                  <button onClick={baixarModeloCSV} className="text-xs underline" style={{ color: T.goldSoft }}>
+                  <button onClick={baixarModeloCSV} className="text-xs underline py-2.5" style={{ color: T.goldSoft }}>
                     baixar modelo
                   </button>
                 </div>
@@ -1612,7 +2162,7 @@ function AppInner() {
                 )}
 
                 {filtered.length === 0 ? (
-                  <EmptyState onAdd={() => setShowAdd(true)} hasSearch={!!search || filterStatus !== "todos"} />
+                  <EmptyState onAdd={abrirNovoCliente} hasSearch={!!search || filterStatus !== "todos"} />
                 ) : (
                   <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
                     {filtered.map((c) => (
@@ -1651,6 +2201,8 @@ function AppInner() {
 
       {showAdd && <ClientLoanForm title="Novo cliente" initial={novoClienteForm()} onClose={() => setShowAdd(false)} onSave={addClientWithLoan} presets={taxaPresets} onSavePreset={salvarPreset} onRemovePreset={removerPreset} />}
 
+      {modaisPlano}
+
       {showAccount && (
         <AccountModal
           user={user}
@@ -1662,6 +2214,12 @@ function AppInner() {
           onRestaurarBackup={restaurarBackup}
           onClose={() => setShowAccount(false)}
           onUpdated={(novoNome) => setNomeUsuario(novoNome)}
+          planoInfo={infoPlano}
+          onVerPlanos={() => { setShowAccount(false); setShowPlanos({}); }}
+          onAtualizarPlano={atualizarAssinatura}
+          onCancelarPlano={cancelarPlano}
+          onPreviaCancelar={previaCancelamento}
+          onExcluirConta={excluirContaApp}
         />
       )}
 
@@ -1681,6 +2239,589 @@ function AppInner() {
           {error}
         </div>
       )}
+    </div>
+  );
+}
+
+// ---------------- TABELA DE COBRANÇA (valor × vezes × parcela) ----------------
+const TABELA_KEY = "agiopay:tabela-cobranca";
+function lerTabelaSalva() {
+  try {
+    return JSON.parse(localStorage.getItem(TABELA_KEY) || "null");
+  } catch {
+    return null;
+  }
+}
+const fmtValorTabela = (n) => "R$ " + n.toLocaleString("pt-BR", { minimumFractionDigits: Number.isInteger(n) ? 0 : 2, maximumFractionDigits: 2 });
+
+function linhasDaTabela({ de, ate, passo, vezes, juros }) {
+  const out = [];
+  if (!(de > 0) || !(ate >= de) || !(passo > 0) || !(vezes > 0) || !(juros >= 0)) return out;
+  for (let v = de; v <= ate + 0.001 && out.length < 60; v += passo) {
+    out.push({ valor: Math.round(v * 100) / 100, parcela: parcelaDiaria(v, juros, vezes).parcela });
+  }
+  return out;
+}
+
+// desenha a tabela como imagem (pra mandar pro cliente)
+function tabelaParaImagem(linhas, vezes) {
+  const W = 520, pad = 40, headH = 62, rowH = 60, dpr = 2;
+  const H = pad * 2 + headH + rowH * linhas.length;
+  const c = document.createElement("canvas");
+  c.width = W * dpr;
+  c.height = H * dpr;
+  const g = c.getContext("2d");
+  g.scale(dpr, dpr);
+  g.fillStyle = "#F3EFE7";
+  g.fillRect(0, 0, W, H);
+  const x = pad, y = pad, w = W - pad * 2, h = headH + rowH * linhas.length;
+  const caminho = () => { g.beginPath(); g.roundRect(x, y, w, h, 18); };
+  caminho();
+  g.fillStyle = "#FFFFFF";
+  g.fill();
+  g.save();
+  caminho();
+  g.clip();
+  g.fillStyle = "#12263A";
+  g.fillRect(x, y, w, headH);
+  const cols = [0.34, 0.28, 0.38];
+  const centros = [];
+  let ac = x;
+  cols.forEach((f) => { centros.push(ac + (w * f) / 2); ac += w * f; });
+  g.textAlign = "center";
+  g.textBaseline = "middle";
+  g.font = "bold 20px Arial, sans-serif";
+  g.fillStyle = "#F2C14E";
+  ["VALOR", "VEZES", "PARCELA"].forEach((t, i) => g.fillText(t, centros[i], y + headH / 2));
+  linhas.forEach((l, i) => {
+    const ry = y + headH + rowH * i;
+    g.strokeStyle = "#E4E4E4";
+    g.lineWidth = 1;
+    g.beginPath();
+    g.moveTo(x, ry);
+    g.lineTo(x + w, ry);
+    g.stroke();
+    g.fillStyle = "#12263A";
+    g.fillText(fmtValorTabela(l.valor), centros[0], ry + rowH / 2);
+    g.fillText(`${vezes}x`, centros[1], ry + rowH / 2);
+    g.fillText(fmt(l.parcela), centros[2], ry + rowH / 2);
+  });
+  g.restore();
+  caminho();
+  g.strokeStyle = "#C9A227";
+  g.lineWidth = 3;
+  g.stroke();
+  return c;
+}
+
+function TabelaCobranca({ vezesInicial, jurosInicial, onClose }) {
+  const salva = useMemo(() => lerTabelaSalva(), []);
+  const [vezes, setVezes] = useState(String(vezesInicial || salva?.vezes || 20));
+  const [juros, setJuros] = useState(String(jurosInicial !== undefined && jurosInicial !== "" ? jurosInicial : salva?.juros ?? 20));
+  const [de, setDe] = useState(String(salva?.de ?? 200));
+  const [ate, setAte] = useState(String(salva?.ate ?? 1000));
+  const [passo, setPasso] = useState(String(salva?.passo ?? 100));
+  const [msg, setMsg] = useState("");
+
+  const v = parseInt(vezes || "0", 10);
+  const j = parseFloat(juros);
+  const linhas = useMemo(() => linhasDaTabela({ de: parseFloat(de), ate: parseFloat(ate), passo: parseFloat(passo), vezes: v, juros: j }), [de, ate, passo, v, j]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(TABELA_KEY, JSON.stringify({ vezes: v || 20, juros: j >= 0 ? j : 20, de, ate, passo }));
+    } catch {
+      // sem armazenamento no aparelho: a tabela só não lembra os valores
+    }
+  }, [v, j, de, ate, passo]);
+
+  const aviso = (t) => { setMsg(t); setTimeout(() => setMsg(""), 2500); };
+
+  const copiar = async () => {
+    const texto = ["Tabela de cobrança diária", ...linhas.map((l) => `${fmtValorTabela(l.valor)} em ${v}x de ${fmt(l.parcela)}`)].join("\n");
+    try {
+      await navigator.clipboard.writeText(texto);
+      aviso("Texto copiado ✓");
+    } catch {
+      aviso("Não deu para copiar neste aparelho.");
+    }
+  };
+
+  const baixarImagem = async () => {
+    const blob = await new Promise((r) => tabelaParaImagem(linhas, v).toBlob(r, "image/png"));
+    if (!blob) return aviso("Não deu para gerar a imagem.");
+    const arquivo = new File([blob], "tabela-de-cobranca.png", { type: "image/png" });
+    if (navigator.canShare?.({ files: [arquivo] })) {
+      try {
+        await navigator.share({ files: [arquivo], title: "Tabela de cobrança" });
+        return;
+      } catch (err) {
+        if (err?.name === "AbortError") return;
+      }
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "tabela-de-cobranca.png";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    aviso("Imagem baixada ✓");
+  };
+
+  return (
+    <div className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center">
+      <div onClick={onClose} className="absolute inset-0" style={{ background: "rgba(0,0,0,0.55)" }} />
+      <div style={{ background: T.paper }} className="relative w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl p-5 max-h-[90dvh] overflow-y-auto">
+        <div className="flex items-center justify-between mb-4">
+          <h2 style={{ color: T.textPaper, fontFamily: "'Fraunces', serif" }} className="text-xl font-semibold">Tabela de cobrança</h2>
+          <button onClick={onClose} aria-label="Fechar" className="p-2 -m-2"><X size={20} style={{ color: T.muted }} /></button>
+        </div>
+
+        <div className="grid grid-cols-2 gap-x-3">
+          <Field label="Quantas vezes (dias)">
+            <IntegerField value={vezes} onChange={setVezes} placeholder="20" />
+          </Field>
+          <Field label="Juros total %">
+            <DecimalField value={juros} onChange={setJuros} placeholder="20" />
+          </Field>
+          <Field label="Valor inicial (R$)">
+            <DecimalField value={de} onChange={setDe} placeholder="200" />
+          </Field>
+          <Field label="Valor final (R$)">
+            <DecimalField value={ate} onChange={setAte} placeholder="1000" />
+          </Field>
+        </div>
+        <Field label="De quanto em quanto (R$)">
+          <DecimalField value={passo} onChange={setPasso} placeholder="100" />
+        </Field>
+
+        {linhas.length === 0 ? (
+          <p style={{ color: T.muted }} className="text-xs mb-3">Preencha as vezes, o juro e os valores para ver a tabela.</p>
+        ) : (
+          <div style={{ border: `3px solid ${T.gold}` }} className="rounded-2xl overflow-hidden mb-3">
+            <table className="w-full text-center">
+              <thead>
+                <tr style={{ background: T.nav, color: T.gold }}>
+                  {["VALOR", "VEZES", "PARCELA"].map((t) => <th key={t} className="py-3 text-xs tracking-widest font-bold">{t}</th>)}
+                </tr>
+              </thead>
+              <tbody style={{ color: T.textPaper, background: "#fff" }}>
+                {linhas.map((l) => (
+                  <tr key={l.valor} style={{ borderTop: `1px solid ${T.line}` }}>
+                    <td className="py-2.5 text-sm font-semibold">{fmtValorTabela(l.valor)}</td>
+                    <td className="py-2.5 text-sm font-semibold">{v}x</td>
+                    <td className="py-2.5 text-sm font-semibold">{fmt(l.parcela)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        <div className="flex flex-wrap items-center gap-2">
+          <button onClick={baixarImagem} disabled={linhas.length === 0} style={{ background: T.green, color: T.onColor }} className="rounded-full px-4 py-2.5 text-xs font-medium disabled:opacity-50">
+            Baixar imagem
+          </button>
+          <button onClick={copiar} disabled={linhas.length === 0} style={{ background: T.paperSoft, color: T.textPaper, border: `1px solid ${T.line}` }} className="rounded-full px-4 py-2.5 text-xs font-medium disabled:opacity-50">
+            Copiar texto
+          </button>
+          {msg && <span style={{ color: T.muted }} className="text-xs">{msg}</span>}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------------- ASSINATURA ----------------
+// planos por quantidade de clientes (iguais aos de server/planos.js; o app usa os de
+// /api/planos, com o preço em vigor, quando consegue buscar)
+const PLANOS_PADRAO = [
+  { id: "gratis", nome: "Grátis", limite: 10, valor: 0 },
+  { id: "basico", nome: "Básico", limite: 50, valor: 29.9 },
+  { id: "profissional", nome: "Profissional", limite: 100, valor: 44.9 },
+  { id: "ilimitado", nome: "Ilimitado", limite: null, valor: 79.9 },
+];
+const rotuloLimite = (p) => (p.limite == null ? "Clientes ilimitados" : `Até ${p.limite} clientes`);
+
+// qual plano vale hoje e quanto do limite já foi usado (o banco aplica a mesma regra):
+// liberada = ilimitado; ativa = plano pago; qualquer outra situação volta ao Grátis
+function avaliarPlano(a, planos, usados) {
+  if (!a) return { conhecida: false };
+  // cancelou, mas o período que já pagou ainda não acabou: continua com o plano até lá
+  const cancelando = a.status === "cancelada" && !!a.plano && !!a.valido_ate && new Date(a.valido_ate) > new Date();
+  const id = a.status === "liberada" ? "ilimitado" : (a.status === "ativa" || cancelando) && a.plano ? a.plano : "gratis";
+  const plano = planos.find((p) => p.id === id) || planos[0];
+  const limite = plano.limite;
+  return {
+    conhecida: true,
+    status: a.status,
+    planoId: id,
+    plano,
+    planoAssinado: planos.find((p) => p.id === a.plano) || null,
+    limite,
+    usados,
+    liberada: a.status === "liberada",
+    pagante: a.status === "ativa",
+    cancelando,
+    validoAte: cancelando ? a.valido_ate : null,
+    podeCancelar: !!a.asaas_subscription_id && (a.status === "ativa" || a.status === "atrasada"),
+    excedeu: limite != null && usados > limite,
+    noLimite: limite != null && usados >= limite,
+    perto: limite != null && usados >= Math.ceil(limite * 0.8),
+  };
+}
+
+const dataBR = (iso) => new Date(iso).toLocaleDateString("pt-BR", { timeZone: "America/Sao_Paulo" });
+
+// pede ao servidor para encerrar a assinatura no Asaas (o plano vale até o fim do período já pago)
+// modo: "previa" (só consulta se dá para pedir reembolso) | "fim_do_periodo" | "reembolsar"
+async function cancelarAssinaturaServidor(modo = "fim_do_periodo") {
+  const { data } = await supabase.auth.getSession();
+  const token = data.session?.access_token;
+  if (!token) throw new Error("sem sessão");
+  const r = await fetch("/api/cancelar-assinatura", { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ modo }) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const e = new Error(j.erro || "não deu para cancelar");
+    e.amigavel = !!j.erro;
+    throw e;
+  }
+  return j;
+}
+
+// pede ao servidor o link de pagamento do plano e leva o usuário até ele
+async function iniciarAssinatura(cpfCnpj = "", plano, formaPagamento) {
+  const { data } = await supabase.auth.getSession();
+  const token = data.session?.access_token;
+  if (!token) throw new Error("sem sessão");
+  const r = await fetch("/api/assinar", { method: "POST", headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" }, body: JSON.stringify({ cpfCnpj, plano, formaPagamento }) });
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok || (!j.url && !j.trocouPlano)) {
+    const e = new Error(j.erro || "pagamento indisponível");
+    e.amigavel = !!j.erro; // mensagem escrita pelo nosso servidor: pode mostrar pro usuário
+    throw e;
+  }
+  if (j.url && !j.pix) window.location.href = j.url; // PIX com QR: o app mostra o QR, sem sair do site
+  return j;
+}
+
+// CPF/CNPJ de quem vai pagar (o Asaas exige pra emitir a cobrança)
+const docDigitos = (v) => (v || "").replace(/\D/g, "").slice(0, 14);
+function formatDoc(v) {
+  const d = docDigitos(v);
+  if (d.length <= 11) return formatCpf(d);
+  return d.replace(/^(\d{2})(\d{0,3})(\d{0,3})(\d{0,4})(\d{0,2}).*/, (_, a, b, c, e, f) => `${a}.${b}${c ? "." + c : ""}${e ? "/" + e : ""}${f ? "-" + f : ""}`);
+}
+function cnpjValido(v) {
+  const d = docDigitos(v);
+  if (d.length !== 14 || /^(\d)\1{13}$/.test(d)) return false;
+  const dv = (n) => {
+    const pesos = n === 12 ? [5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2] : [6, 5, 4, 3, 2, 9, 8, 7, 6, 5, 4, 3, 2];
+    let soma = 0;
+    for (let i = 0; i < n; i++) soma += parseInt(d[i], 10) * pesos[i];
+    const r = soma % 11;
+    return r < 2 ? 0 : 11 - r;
+  };
+  return dv(12) === parseInt(d[12], 10) && dv(13) === parseInt(d[13], 10);
+}
+function docValido(v) {
+  const d = docDigitos(v);
+  return (d.length === 11 && cpfValido(d)) || (d.length === 14 && cnpjValido(d));
+}
+
+// só para contas liberadas: mostra o que o servidor enxerga da configuração da cobrança
+function DiagnosticoCobranca() {
+  const [estado, setEstado] = useState(null); // { carregando } | { dados } | { erro }
+  const verificar = async () => {
+    setEstado({ carregando: true });
+    try {
+      const { data } = await supabase.auth.getSession();
+      const r = await fetch("/api/diagnostico-cobranca", { headers: { Authorization: `Bearer ${data.session?.access_token || ""}` } });
+      const j = await r.json().catch(() => null);
+      if (!j) setEstado({ erro: "O servidor não respondeu (a função ainda não foi publicada neste deploy?)." });
+      else if (!r.ok) setEstado({ erro: j.erro || "Não deu para verificar." });
+      else setEstado({ dados: j });
+    } catch {
+      setEstado({ erro: "Sem conexão com o servidor." });
+    }
+  };
+  return (
+    <div style={{ borderTop: `1px solid ${T.line}` }} className="pt-5 mb-6">
+      <p style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-medium mb-1">Verificar cobrança (administração)</p>
+      <p style={{ color: T.muted }} className="text-xs mb-3">Mostra se o servidor está enxergando as variáveis do Asaas neste endereço. Não mostra nenhum valor secreto.</p>
+      <button onClick={verificar} disabled={estado?.carregando} style={{ background: T.paperSoft, color: T.textPaper, border: `1px solid ${T.line}` }} className="rounded-full px-4 py-2.5 text-xs font-medium disabled:opacity-50">
+        {estado?.carregando ? "Verificando…" : "Verificar agora"}
+      </button>
+      {estado?.erro && <p style={{ color: T.red }} className="text-xs mt-2">{estado.erro}</p>}
+      {estado?.dados && (
+        <div style={{ background: T.paperSoft, border: `1px solid ${T.line}` }} className="rounded-xl p-3 mt-3 space-y-1.5">
+          {Object.entries(estado.dados).map(([k, v]) => (
+            <Row key={k} label={k} value={String(v)} color={String(v).startsWith("NÃO") || String(v).startsWith("valor estranho") ? T.red : undefined} />
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function PedirDocumento({ onConfirmar, onCancelar, busy }) {
+  const [doc, setDoc] = useState("");
+  const d = docDigitos(doc);
+  const invalido = (d.length === 11 || d.length === 14) && !docValido(doc);
+  return (
+    <div className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center">
+      <div onClick={onCancelar} className="absolute inset-0" style={{ background: "rgba(0,0,0,0.55)" }} />
+      <div style={{ background: T.paper }} className="relative w-full sm:max-w-sm rounded-t-3xl sm:rounded-3xl p-5 max-h-[90dvh] overflow-y-auto">
+        <h2 style={{ color: T.textPaper, fontFamily: "'Fraunces', serif" }} className="text-xl font-semibold mb-1">Gerar cobrança</h2>
+        <p style={{ color: T.muted }} className="text-xs mb-4">Para emitir a cobrança, o Asaas (nosso meio de pagamento) precisa do CPF ou CNPJ de quem vai pagar. Você escolhe PIX, boleto ou cartão na próxima tela.</p>
+        <Field label="CPF ou CNPJ">
+          <input
+            style={inputStyle}
+            className="w-full rounded-lg px-3 py-2.5 text-sm outline-none"
+            type="text"
+            inputMode="numeric"
+            autoComplete="off"
+            placeholder="000.000.000-00"
+            value={doc}
+            onChange={(e) => setDoc(formatDoc(e.target.value))}
+            onKeyDown={(e) => e.key === "Enter" && docValido(doc) && !busy && onConfirmar(d)}
+          />
+        </Field>
+        {invalido && <p style={{ color: T.red }} className="text-xs -mt-2 mb-3">Número inválido — confira os dígitos.</p>}
+        <div className="flex gap-2 mt-1">
+          <button onClick={onCancelar} style={{ background: T.paperSoft, color: T.textPaper, border: `1px solid ${T.line}` }} className="flex-1 rounded-full py-2.5 text-sm font-medium">Cancelar</button>
+          <button onClick={() => onConfirmar(d)} disabled={!docValido(doc) || busy} style={{ background: docValido(doc) ? T.green : T.line, color: docValido(doc) ? T.onColor : T.muted }} className="flex-1 rounded-full py-2.5 text-sm font-medium disabled:cursor-not-allowed">
+            {busy ? "Aguarde…" : "Continuar"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// atalhos de plano e backup, sempre à vista na aba Hoje
+function SuaConta({ info, clientes, diasSemBackup, online, backupBusy, onBackup, onConta, onPlanos }) {
+  const velho = clientes > 0 && diasSemBackup >= 7;
+  const quando = diasSemBackup === Infinity ? "Nenhum backup ainda" : diasSemBackup === 0 ? "Backup feito hoje" : `Último backup há ${diasSemBackup} dia${diasSemBackup === 1 ? "" : "s"}`;
+  return (
+    <div className="grid gap-3 sm:grid-cols-2 mt-6">
+      {info.conhecida && (
+        <div style={CARD} className="rounded-2xl p-4">
+          <p style={{ color: T.muted }} className="text-[11px] uppercase tracking-wide font-semibold">Seu plano</p>
+          <p style={{ color: T.textPaper, fontFamily: FONT_DISPLAY }} className="mt-1 font-bold">{info.liberada ? "Conta liberada" : info.plano.nome}</p>
+          {info.limite != null ? (
+            <>
+              <div style={{ background: T.paperSoft, border: `1px solid ${T.line}` }} className="h-2 rounded-full overflow-hidden my-2">
+                <div style={{ width: `${Math.min(100, (info.usados / info.limite) * 100)}%`, background: info.excedeu ? T.red : info.perto ? T.goldSoft : T.green }} className="h-full rounded-full" />
+              </div>
+              <p style={{ color: T.muted }} className="text-xs">{info.usados} de {info.limite} clientes</p>
+            </>
+          ) : (
+            <p style={{ color: T.muted }} className="text-xs mt-1">Clientes ilimitados.</p>
+          )}
+          {info.cancelando && <p style={{ color: T.amber }} className="text-xs mt-1.5">Cancelado: o plano vale até {dataBR(info.validoAte)}.</p>}
+          {!info.liberada && (
+            <button onClick={onPlanos} style={{ color: T.goldSoft }} className="mt-2 text-xs font-semibold underline py-2">{info.pagante ? "Mudar de plano" : info.cancelando ? "Reativar" : "Conhecer os planos"}</button>
+          )}
+        </div>
+      )}
+      <div style={velho ? { background: T.amberTint, border: "1px solid #F3D9B1" } : CARD} className="rounded-2xl p-4">
+        <p style={{ color: T.muted }} className="text-[11px] uppercase tracking-wide font-semibold flex items-center gap-1.5"><HardDriveDownload size={13} /> Backup</p>
+        <p style={{ color: T.textPaper, fontFamily: FONT_DISPLAY }} className="mt-1 font-bold">{quando}</p>
+        <p style={{ color: T.muted }} className="text-xs mt-1">Baixe um arquivo com tudo da sua conta e guarde fora do celular.</p>
+        <div className="mt-2 flex flex-wrap items-center gap-x-3">
+          <button onClick={onBackup} disabled={!online || backupBusy} style={{ background: T.gold, color: T.onColor }} className="rounded-full px-4 py-2.5 text-xs font-medium disabled:opacity-50">{backupBusy ? "Gerando…" : "Baixar backup"}</button>
+          <button onClick={onConta} style={{ color: T.goldSoft }} className="text-xs font-semibold underline py-2.5">Restaurar de um backup</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// faixa no topo: perto do limite, no limite ou acima dele
+function AvisoPlano({ info, onVerPlanos }) {
+  if (!info.conhecida || info.limite == null || !info.perto) return null;
+  const texto = info.excedeu
+    ? `Seu plano ${info.plano.nome} permite ${info.limite} clientes e você tem ${info.usados}. Só dá para consultar e apagar clientes até assinar um plano maior.`
+    : info.noLimite
+    ? `Você chegou ao limite do plano ${info.plano.nome}: ${info.usados} de ${info.limite} clientes.`
+    : `Plano ${info.plano.nome}: ${info.usados} de ${info.limite} clientes.`;
+  return (
+    <div style={{ background: info.excedeu ? T.redTint : T.amberTint, color: T.textPaper, border: `1px solid ${info.excedeu ? "#F2C4BE" : "#F3D9B1"}` }} className="rounded-xl px-4 py-3 text-sm mb-4 flex flex-wrap items-center justify-between gap-2">
+      <span>{texto}</span>
+      <button onClick={onVerPlanos} style={{ background: T.green, color: T.onColor }} className="rounded-full px-4 py-2.5 text-xs font-medium">Ver planos</button>
+    </div>
+  );
+}
+
+// "como você quer pagar?" para quem já escolheu o plano e ainda não pagou (ou quer trocar a forma)
+function FormaPagamentoModal({ plano, busy, erro, onEscolher, onClose }) {
+  const opcoes = [
+    ["PIX", "PIX", "Aparece aqui mesmo. Você paga todo mês."],
+    ["CREDIT_CARD", "Cartão de crédito", "Renova sozinho todo mês."],
+    ["BOLETO", "Boleto", "Você paga todo mês."],
+  ];
+  return (
+    <div className="fixed inset-0 z-[65] flex items-end sm:items-center justify-center">
+      <div onClick={() => { if (!busy) onClose(); }} className="absolute inset-0" style={{ background: "rgba(0,0,0,0.55)" }} />
+      <div style={{ background: T.paper }} className="relative w-full sm:max-w-sm rounded-t-3xl sm:rounded-3xl p-5 max-h-[92dvh] overflow-y-auto">
+        <div className="flex items-center justify-between mb-1">
+          <h2 style={{ color: T.textPaper, fontFamily: "'Fraunces', serif" }} className="text-xl font-semibold">Como você quer pagar?</h2>
+          <button onClick={onClose} disabled={busy} aria-label="Fechar" className="p-2 -m-2"><X size={20} style={{ color: T.muted }} /></button>
+        </div>
+        <p style={{ color: T.muted }} className="text-xs mb-3">{plano ? `Plano ${plano.nome} · ${fmt(plano.valor)}/mês. ` : ""}Você pode trocar a forma de pagamento quando quiser, enquanto não pagar.</p>
+        <div className="space-y-2">
+          {opcoes.map(([k, nome, dica]) => (
+            <button key={k} onClick={() => onEscolher(k)} disabled={busy} style={{ ...CARD, color: T.textPaper }} className="w-full rounded-2xl p-3.5 text-left disabled:opacity-50">
+              <span className="block font-semibold text-sm">{busy ? "Aguarde…" : nome}</span>
+              <span style={{ color: T.muted }} className="block text-xs mt-0.5">{dica}</span>
+            </button>
+          ))}
+        </div>
+        {erro && <p style={{ color: T.red }} className="text-xs mt-3">{erro}</p>}
+      </div>
+    </div>
+  );
+}
+
+// pagamento por PIX sem sair do app: QR Code, copia-e-cola e confirmação automática
+function PixModal({ info, planos, onClose, onTrocar }) {
+  const [copiado, setCopiado] = useState(false);
+  const pl = planos.find((x) => x.id === info.plano);
+  const copiar = async () => {
+    try {
+      await navigator.clipboard.writeText(info.pix.copiaECola);
+      setCopiado(true);
+      setTimeout(() => setCopiado(false), 3000);
+    } catch {
+      /* sem permissão para copiar: a pessoa seleciona o texto */
+    }
+  };
+  return (
+    <div className="fixed inset-0 z-[65] flex items-end sm:items-center justify-center">
+      <div onClick={onClose} className="absolute inset-0" style={{ background: "rgba(0,0,0,0.55)" }} />
+      <div style={{ background: T.paper }} className="relative w-full sm:max-w-sm rounded-t-3xl sm:rounded-3xl p-5 max-h-[92dvh] overflow-y-auto">
+        <div className="flex items-center justify-between mb-1">
+          <h2 style={{ color: T.textPaper, fontFamily: "'Fraunces', serif" }} className="text-xl font-semibold">Pague com PIX</h2>
+          <button onClick={onClose} aria-label="Fechar" className="p-2 -m-2"><X size={20} style={{ color: T.muted }} /></button>
+        </div>
+        <p style={{ color: T.muted }} className="text-xs mb-3">Plano {pl?.nome || ""}{pl ? ` · ${fmt(pl.valor)}/mês` : ""}. Abra o app do seu banco, escolha PIX e leia o QR Code ou use o copia-e-cola.</p>
+        {info.pix.imagem && <img src={`data:image/png;base64,${info.pix.imagem}`} alt="QR Code do PIX" className="mx-auto w-52 h-52 rounded-xl" style={{ border: `1px solid ${T.line}` }} />}
+        <label style={{ color: T.muted }} className="block text-[11px] uppercase tracking-wide mt-3 mb-1">PIX copia e cola</label>
+        <div className="flex gap-2">
+          <input readOnly value={info.pix.copiaECola} onFocus={(e) => e.target.select()} style={inputStyle} className="min-w-0 flex-1 rounded-lg px-3 py-2.5 text-xs outline-none" />
+          <button onClick={copiar} style={{ background: T.gold, color: T.onColor }} className="rounded-lg px-4 text-xs font-medium shrink-0">{copiado ? "Copiado!" : "Copiar"}</button>
+        </div>
+        <p style={{ color: T.goldSoft }} className="text-xs mt-3 flex items-center gap-1.5"><RefreshCw size={12} className="animate-spin" /> Aguardando o pagamento… confirmamos sozinho, é só pagar.</p>
+        {info.pix.expiraEm && <p style={{ color: T.muted }} className="text-[11px] mt-1">Este PIX vale até {String(info.pix.expiraEm).slice(0, 10).split("-").reverse().join("/")}.</p>}
+        <button onClick={onTrocar} style={{ ...CARD, color: T.textPaper }} className="w-full rounded-full py-2.5 text-sm font-medium mt-4">Pagar com cartão ou boleto</button>
+        {info.url && <a href={info.url} target="_blank" rel="noreferrer" style={{ color: T.muted }} className="block text-[11px] underline mt-2 py-1">Abrir esta cobrança na página do Asaas</a>}
+      </div>
+    </div>
+  );
+}
+
+function EscolherPlano({ planos, info, onEscolher, onClose, busy, erro, motivo, sugestao, forma = "PIX", onForma }) {
+  // quantos clientes o plano precisa comportar: os de hoje, ou os de hoje + os do arquivo
+  const precisa = sugestao ? sugestao.total : info.usados;
+  const cabe = (p) => p.limite == null || precisa <= p.limite;
+  const recomendado = sugestao ? planos.filter((p) => p.valor > 0 && cabe(p)).sort((a, b) => a.valor - b.valor)[0]?.id : null;
+  const origem = sugestao?.origem === "planilha" ? "A planilha" : "O backup";
+  const plural = (n) => `${n} cliente${n === 1 ? "" : "s"}`;
+  return (
+    <div className="fixed inset-0 z-[65] flex items-end sm:items-center justify-center">
+      <div onClick={onClose} className="absolute inset-0" style={{ background: "rgba(0,0,0,0.55)" }} />
+      <div style={{ background: T.paper }} className="relative w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl p-5 max-h-[90dvh] overflow-y-auto">
+        <div className="flex items-center justify-between mb-1">
+          <h2 style={{ color: T.textPaper, fontFamily: "'Fraunces', serif" }} className="text-xl font-semibold">{sugestao ? `${origem} não cabe no plano ${info.plano.nome}` : "Escolha seu plano"}</h2>
+          <button onClick={onClose} aria-label="Fechar" className="p-2 -m-2"><X size={20} style={{ color: T.muted }} /></button>
+        </div>
+        {sugestao ? (
+          <div className="text-xs mb-4" style={{ color: T.muted }}>
+            <p>Você tem <b>{plural(info.usados)}</b> e {origem.toLowerCase()} traz <b>{plural(sugestao.novos)}</b> novo{sugestao.novos === 1 ? "" : "s"}: ficaria com <b>{plural(sugestao.total)}</b>. O plano {info.plano.nome} permite {info.limite}.</p>
+            <p className="mt-1.5">{recomendado ? `Troque para um plano que comporte tudo e suba de uma vez. Nada foi gravado até agora.${info.pagante ? " Assim que o plano mudar, o arquivo sobe sozinho." : ` Depois do pagamento, volte e ${sugestao.origem === "planilha" ? "importe" : "restaure"} o mesmo arquivo.`}` : "Nenhum plano tem tanto espaço. Reduza o arquivo ou fale com a gente."}</p>
+          </div>
+        ) : (
+          <p style={{ color: T.muted }} className="text-xs mb-4">{motivo || `Você tem ${info.usados} cliente${info.usados === 1 ? "" : "s"}. O limite vale para clientes cadastrados.`}</p>
+        )}
+
+        <div className="space-y-2.5">
+          {planos.map((p) => {
+            const atual = p.id === info.planoId && !info.cancelando; // cancelando: pode "reativar" o mesmo plano
+            const pequeno = !cabe(p);
+            const sugerido = p.id === recomendado;
+            return (
+              <div key={p.id} style={{ border: `${sugerido ? 2 : 1}px solid ${sugerido ? T.green : atual ? T.gold : T.line}`, background: atual ? T.goldTint : T.paperSoft }} className="rounded-2xl p-3.5">
+                <div className="flex items-baseline justify-between gap-2">
+                  <span style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-semibold">{p.nome}{atual && <span style={{ color: T.goldSoft }} className="text-[11px] font-medium"> · seu plano</span>}{sugerido && <span style={{ color: T.green }} className="text-[11px] font-medium"> · recomendado</span>}</span>
+                  <span style={{ color: T.textPaper }} className="text-sm font-semibold tabular-nums">{p.valor > 0 ? `${fmt(p.valor)}/mês` : "R$ 0"}</span>
+                </div>
+                <p style={{ color: T.muted }} className="text-xs mt-0.5">{rotuloLimite(p)}</p>
+                {p.valor > 0 && (
+                  <button
+                    onClick={() => onEscolher(p.id)}
+                    disabled={busy || atual || pequeno}
+                    style={{ background: atual || pequeno ? T.line : T.green, color: atual || pequeno ? T.muted : T.onColor }}
+                    className="mt-2.5 w-full rounded-full py-2.5 text-xs font-medium disabled:cursor-not-allowed"
+                  >
+                    {busy ? "Aguarde…" : atual && !pequeno ? "Plano atual" : pequeno ? `Não comporta ${plural(precisa)}` : info.cancelando && p.id === info.planoId ? "Reativar este plano" : info.pagante ? "Mudar para este plano" : "Assinar"}
+                  </button>
+                )}
+              </div>
+            );
+          })}
+        </div>
+        {!info.pagante && onForma && (
+          <div className="mt-4">
+            <p style={{ color: T.textPaper }} className="text-xs font-semibold mb-1.5">Como você quer pagar?</p>
+            <div className="grid grid-cols-3 gap-1 rounded-full p-1" style={{ background: T.paperSoft, border: `1px solid ${T.line}` }} role="radiogroup" aria-label="Forma de pagamento">
+              {[["PIX", "PIX"], ["CREDIT_CARD", "Cartão"], ["BOLETO", "Boleto"]].map(([k, nome]) => (
+                <button key={k} role="radio" aria-checked={forma === k} onClick={() => onForma(k)} style={{ background: forma === k ? T.gold : "transparent", color: forma === k ? T.onColor : T.textPaper }} className="rounded-full min-h-[40px] text-sm font-medium">{nome}</button>
+              ))}
+            </div>
+            <p style={{ color: T.muted }} className="text-[11px] mt-1.5">{forma === "CREDIT_CARD" ? "O cartão renova sozinho todo mês." : "Com PIX ou boleto você paga todo mês: o Asaas avisa por email quando chegar a hora."}</p>
+          </div>
+        )}
+        {erro && <p style={{ color: T.red }} className="text-xs mt-3">{erro}</p>}
+        <p style={{ color: T.muted }} className="text-[11px] mt-3">{forma === "PIX" && !info.pagante ? "O QR Code do PIX aparece aqui mesmo. " : "Você paga na página segura do Asaas e volta para cá. "}Cancele quando quiser; até 7 dias depois do primeiro pagamento você pode pedir o dinheiro de volta.</p>
+      </div>
+    </div>
+  );
+}
+
+// quando o plano não comporta os clientes que a pessoa já tem (por exemplo, depois de atrasar):
+// só consulta, backup, escolher plano ou apagar clientes
+function PaywallScreen({ info, email, onVerPlanos, onConsulta, onAtualizar, onBackup, backupBusy, onSair, extra }) {
+  const titulo = info.status === "atrasada" ? "Pagamento em atraso" : info.status === "cancelada" ? "Assinatura cancelada" : "Você passou do limite do seu plano";
+  const antes = info.planoAssinado ? ` do plano ${info.planoAssinado.nome}` : "";
+  const texto = info.status === "atrasada"
+    ? `Não identificamos o pagamento${antes}. Enquanto isso, o plano Grátis vale: até ${info.limite} clientes, e você tem ${info.usados}.`
+    : info.status === "cancelada"
+    ? `Sua assinatura${antes} foi cancelada. O plano Grátis vai até ${info.limite} clientes, e você tem ${info.usados}.`
+    : `O plano ${info.plano.nome} vai até ${info.limite} clientes, e você tem ${info.usados}.`;
+  return (
+    <div style={{ background: T.ink, fontFamily: "'Inter', system-ui, sans-serif" }} className="min-h-[100dvh] w-full flex items-center justify-center px-4 py-8">
+      <div style={CARD} className="w-full max-w-sm rounded-3xl p-7 text-center">
+        <ShieldCheck size={28} style={{ color: T.gold, margin: "0 auto 10px" }} />
+        <h1 style={{ fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif", color: T.textPaper }} className="text-xl font-semibold mb-1.5">{titulo}</h1>
+        <p style={{ color: T.muted }} className="text-sm mb-5">{texto} Escolha um plano para voltar a criar e alterar tudo, ou apague clientes até ficar dentro do limite.</p>
+        <button onClick={onVerPlanos} style={{ background: T.green, color: T.onColor }} className="w-full rounded-full py-2.5 text-sm font-medium">Ver planos</button>
+        <button onClick={onAtualizar} style={{ color: T.muted }} className="mt-1 py-2.5 px-2 text-xs underline">Já paguei, atualizar</button>
+        <div style={{ borderTop: `1px solid ${T.line}` }} className="mt-4 pt-4">
+          <p style={{ color: T.muted }} className="text-xs mb-2">Seus dados continuam guardados.</p>
+          <div className="flex flex-wrap items-center justify-center gap-2">
+            <button onClick={onConsulta} style={{ background: T.paperSoft, color: T.textPaper, border: `1px solid ${T.line}` }} className="rounded-full px-4 py-2.5 text-xs font-medium">Só consultar</button>
+            <button onClick={onBackup} disabled={backupBusy} style={{ background: T.paperSoft, color: T.textPaper, border: `1px solid ${T.line}` }} className="rounded-full px-4 py-2.5 text-xs font-medium disabled:opacity-50">
+              {backupBusy ? "Aguarde…" : "Baixar meus dados"}
+            </button>
+          </div>
+        </div>
+        <p style={{ color: T.muted }} className="text-xs mt-4">Conta: {email}</p>
+        <button onClick={onSair} style={{ color: T.muted }} className="py-2.5 px-3 text-xs underline">Sair</button>
+      </div>
+      {extra}
     </div>
   );
 }
@@ -1706,19 +2847,21 @@ function ClientDossie({ client, onBack, onEditClient, onDeleteClient, onAddLoan,
 
   return (
     <div>
-      <button onClick={onBack} className="flex items-center gap-1.5 mb-4 text-sm" style={{ color: T.textInk }}>
+      <button onClick={onBack} className="flex items-center gap-1.5 mb-2 py-2 pr-4 text-sm" style={{ color: T.textInk }}>
         <ArrowLeft size={15} /> Voltar
       </button>
 
       <div style={CARD} className="rounded-2xl p-4 sm:p-5 mb-4">
         <div className="flex items-start justify-between gap-2 mb-1">
-          <h2 style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-xl sm:text-2xl font-semibold truncate">{client.nome}</h2>
+          <h2 style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-xl sm:text-2xl font-semibold min-w-0 break-words">{client.nome}</h2>
           <div className="flex items-center gap-3 shrink-0">
-            <button onClick={onExportPDF} title="Exportar PDF"><FileDown size={17} style={{ color: T.muted }} /></button>
-            <button onClick={() => setEditingClient(true)} title="Editar cliente"><Pencil size={17} style={{ color: T.muted }} /></button>
+            <button onClick={onExportPDF} title="Exportar PDF" aria-label="Exportar PDF" className="p-2 -m-2"><FileDown size={17} style={{ color: T.muted }} /></button>
+            <button onClick={() => setEditingClient(true)} title="Editar cliente" aria-label="Editar cliente" className="p-2 -m-2"><Pencil size={17} style={{ color: T.muted }} /></button>
           </div>
         </div>
         {client.telefone && <p style={{ color: T.muted }} className="text-sm mb-2">{client.telefone}</p>}
+        {client.cpf && <p style={{ color: T.muted }} className="text-sm mb-2">CPF {client.cpf}</p>}
+        {client.endereco && <p style={{ color: T.muted }} className="text-sm mb-2">{client.endereco}</p>}
 
         <div className="grid grid-cols-3 gap-2 mt-3">
           <MiniStat label="Emprestado" value={fmt(calc.totalEmprestado)} />
@@ -1743,7 +2886,7 @@ function ClientDossie({ client, onBack, onEditClient, onDeleteClient, onAddLoan,
 
       <div className="flex items-center justify-between gap-2 mb-3 flex-wrap">
         <p style={{ color: T.textInk }} className="text-sm font-medium">Histórico de empréstimos</p>
-        <button onClick={() => setAddingLoan(true)} style={{ background: T.gold, color: T.onColor }} className="flex items-center gap-1 rounded-full px-3 py-1.5 text-xs font-medium whitespace-nowrap shrink-0">
+        <button onClick={() => setAddingLoan(true)} style={{ background: T.gold, color: T.onColor }} className="flex items-center gap-1 rounded-full px-3.5 py-2.5 text-xs font-medium whitespace-nowrap shrink-0">
           <Plus size={13} strokeWidth={2.5} /> Novo empréstimo
         </button>
       </div>
@@ -1775,7 +2918,7 @@ function ClientDossie({ client, onBack, onEditClient, onDeleteClient, onAddLoan,
 
       {editingClient && (
         <EditClientForm
-          initial={{ nome: client.nome, telefone: client.telefone, observacoes: client.observacoes }}
+          initial={{ nome: client.nome, telefone: client.telefone, cpf: client.cpf, endereco: client.endereco, observacoes: client.observacoes }}
           onClose={() => setEditingClient(false)}
           onSave={async (data) => { await onEditClient(data); setEditingClient(false); }}
         />
@@ -1791,13 +2934,15 @@ function ClientDossie({ client, onBack, onEditClient, onDeleteClient, onAddLoan,
           editando
           initial={{
             ...novoEmprestimoForm(),
-            tipo: editingLoan.parcelado ? "parcelado" : "unico",
+            tipo: editingLoan.pagamentoDiario ? "pagdiario" : editingLoan.parcelasMensais ? "mensal" : editingLoan.parcelado ? "parcelado" : editingLoan.jurosDiario ? "diario" : "unico",
+            taxaDia: editingLoan.pagamentoDiario ? "" : editingLoan.jurosDiario ? String(editingLoan.taxaDia > 0 ? editingLoan.taxaDia : Math.round((editingLoan.taxaJuros / (editingLoan.prazoDias || 1)) * 100) / 100) : "",
+            qtdParcelas: String(editingLoan.prazoDias),
             valor: String(editingLoan.valor),
             taxaJuros: String(editingLoan.taxaJuros),
             prazoDias: String(editingLoan.prazoDias),
             dataEmprestimo: editingLoan.dataEmprestimo,
             garantia: editingLoan.garantia,
-            diasCobranca: editingLoan.parcelado ? editingLoan.diasCobranca : DIAS_SEG_SAB,
+            diasCobranca: editingLoan.parcelado || editingLoan.jurosDiario || editingLoan.pagamentoDiario ? editingLoan.diasCobranca : DIAS_SEG_SAB,
             pularFeriados: editingLoan.pularFeriados,
           }}
           onClose={() => setEditingLoan(null)}
@@ -1824,7 +2969,7 @@ function MiniStat({ label, value, color }) {
   return (
     <div style={{ background: T.paperSoft }} className="rounded-lg p-2.5">
       <div style={{ color: T.muted }} className="text-[10px] uppercase tracking-wide mb-0.5">{label}</div>
-      <div style={{ color: color || T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-sm font-semibold tabular-nums truncate">{value}</div>
+      <div style={{ color: color || T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-[clamp(11px,3.4vw,14px)] sm:text-sm font-semibold tabular-nums truncate">{value}</div>
     </div>
   );
 }
@@ -1841,6 +2986,10 @@ function LoanCard({ loan, expanded, onToggle, onPay, onEditPayment, onRemovePaym
 
   const subtitulo = calc.parcelado
     ? `${calc.pagas}/${calc.parcelas.length} parcelas pagas` + (calc.atrasado ? ` · ${calc.atrasadas.length} atrasada${calc.atrasadas.length > 1 ? "s" : ""}` : "")
+    : calc.pagamentoDiario
+    ? `${fmt(calc.valorDiario)} por dia` + (calc.atrasado ? ` · ${calc.diasAtraso}d de atraso` : calc.diaAtual >= calc.diasPrevistos ? " · último dia" : ` · dia ${calc.diaAtual}/${calc.diasPrevistos}`)
+    : calc.diario
+    ? (calc.taxaDia ? `${calc.taxaDia}% ao dia × ${calc.diasTotal} dias` : `${loan.taxaJuros}% em ${calc.diasTotal} dias`) + (calc.atrasado ? ` · ${calc.diasAtraso}d de atraso` : ` · juro ${calc.diasContados}/${calc.diasTotal} dias`)
     : `${loan.taxaJuros}% a.m.` + (calc.atrasado ? ` · ${calc.diasAtraso}d de atraso` : ` · ${calc.periodos} período${calc.periodos > 1 ? "s" : ""}`);
 
   // joga as parcelas atrasadas pra depois da última parcela, nos mesmos dias
@@ -1873,9 +3022,9 @@ function LoanCard({ loan, expanded, onToggle, onPay, onEditPayment, onRemovePaym
     <div style={CARD} className="rounded-2xl overflow-hidden">
       <button onClick={onToggle} className="w-full flex items-center justify-between px-4 py-3.5 text-left">
         <div className="min-w-0">
-          <div style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-medium truncate flex items-center gap-1.5">
-            {fmt(loan.valor)} emprestado
-            {calc.atrasado && <AlertTriangle size={12} style={{ color: T.red }} />}
+          <div style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-medium flex items-start gap-1.5">
+            <span className="min-w-0">{fmt(loan.valor)} emprestado</span>
+            {calc.atrasado && <AlertTriangle size={12} style={{ color: T.red }} className="mt-1.5 shrink-0" />}
           </div>
           <div style={{ color: calc.atrasado ? T.red : T.muted, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-xs mt-0.5">
             {fmtData(loan.dataEmprestimo)} · {subtitulo}
@@ -1900,6 +3049,24 @@ function LoanCard({ loan, expanded, onToggle, onPay, onEditPayment, onRemovePaym
                 <Row label={`Total a receber (${calc.parcelas.length} parcelas)`} value={fmt(calc.totalDevido)} bold />
                 <Row label={`Lucro (${loan.valor > 0 ? Math.round((calc.juros / loan.valor) * 100) : 0}%)`} value={fmt(calc.juros)} color={T.greenSoft} />
               </>
+            ) : calc.pagamentoDiario ? (
+              <>
+                <Row label={`Parcela por dia (${calc.diasPrevistos}×)`} value={fmt(calc.valorDiario)} />
+                {!positivo && (calc.cobrarHoje > 0.01 || calc.ehDiaDeCobranca) && (
+                  <Row label={calc.diaAtual >= calc.diasPrevistos ? "Cobrar hoje (quitar tudo)" : "Cobrar hoje"} value={fmt(calc.cobrarHoje)} bold color={calc.atrasado ? T.red : undefined} />
+                )}
+                {!positivo && !calc.ehDiaDeCobranca && calc.proximaCobranca && (
+                  <Row label={`Próxima cobrança (${fmtDataCurta(calc.proximaCobranca)})`} value={fmt(calc.valorProxima)} />
+                )}
+                <Row label={`Juros (${loan.taxaJuros}% fixo no total)`} value={fmt(calc.juros)} color={T.greenSoft} />
+                <Row label="Total a receber" value={fmt(calc.totalDevido)} bold />
+              </>
+            ) : calc.diario ? (
+              <>
+                <Row label={`Juros até hoje (${fmt(calc.jurosDia)}/dia · ${calc.diasContados} de ${calc.diasTotal} dias)`} value={fmt(calc.juros)} />
+                <Row label="Juros total combinado" value={fmt(calc.jurosTotal)} color={T.greenSoft} />
+                <Row label="Total devido hoje" value={fmt(calc.totalDevido)} bold />
+              </>
             ) : (
               <>
                 <Row label={`Juros (${loan.taxaJuros}% × ${calc.periodos} período${calc.periodos > 1 ? "s" : ""} de ${calc.prazoDias}d)`} value={fmt(calc.juros)} />
@@ -1908,16 +3075,17 @@ function LoanCard({ loan, expanded, onToggle, onPay, onEditPayment, onRemovePaym
             )}
             <Row label="Já pago" value={fmt(calc.totalPago)} color={T.greenSoft} />
             <Row label="Saldo em aberto" value={positivo ? "Quitado" : fmt(calc.saldo)} color={positivo ? T.green : T.red} bold />
-            {calc.parcelado && <Row label="Cobrança" value={rotuloDias(loan.diasCobranca) + (loan.pularFeriados ? ", sem feriados" : "")} />}
+            {loan.parcelasMensais && <Row label="Juros" value={`${loan.taxaJuros}% ao mês`} />}
+            {(calc.diario || calc.pagamentoDiario || (calc.parcelado && !loan.parcelasMensais)) && <Row label="Cobrança" value={rotuloDias(loan.diasCobranca) + (loan.pularFeriados ? ", sem feriados" : "")} />}
             {loan.garantia && <Row label="Garantia" value={loan.garantia} />}
           </div>
 
           {!positivo && (
             <div className="flex flex-wrap gap-2 mt-3">
-              <button onClick={() => setConfirmQuitar(true)} style={{ background: T.green, color: T.onColor }} className="flex items-center gap-1 rounded-full px-3.5 py-1.5 text-xs font-medium">
+              <button onClick={() => setConfirmQuitar(true)} style={{ background: T.green, color: T.onColor }} className="flex items-center gap-1 rounded-full px-3.5 py-2.5 text-xs font-medium">
                 <CheckCheck size={13} /> Quitar empréstimo
               </button>
-              {calc.parcelado && calc.atrasadas.length > 0 && (
+              {calc.parcelado && !loan.parcelasMensais && calc.atrasadas.length > 0 && (
                 <button onClick={abrirReagendar} style={{ background: T.red, color: T.onColor }} className="flex items-center gap-1 rounded-full px-3.5 py-1.5 text-xs font-medium">
                   <CalendarClock size={13} /> Reagendar atrasadas ({calc.atrasadas.length})
                 </button>
@@ -2002,10 +3170,10 @@ function LoanCard({ loan, expanded, onToggle, onPay, onEditPayment, onRemovePaym
           )}
 
           <div className="flex items-center gap-4 mt-3 pt-3" style={{ borderTop: `1px solid ${T.line}` }}>
-            <button onClick={onEdit} className="flex items-center gap-1 text-xs" style={{ color: T.muted }}>
+            <button onClick={onEdit} className="flex items-center gap-1 text-xs py-2.5" style={{ color: T.muted }}>
               <Pencil size={12} /> Editar
             </button>
-            <button onClick={() => setConfirmRemove(true)} className="flex items-center gap-1 text-xs" style={{ color: T.red }}>
+            <button onClick={() => setConfirmRemove(true)} className="flex items-center gap-1 text-xs py-2.5" style={{ color: T.red }}>
               <Trash2 size={12} /> Remover empréstimo
             </button>
           </div>
@@ -2107,10 +3275,10 @@ function BaixaControls({ parcela: p, onBaixar, onCancelar }) {
     return (
       <div className="flex items-center gap-1.5">
         <DecimalField value={valor} onChange={setValor} className="w-24! py-1.5!" />
-        <button onClick={confirmar} disabled={!(v > 0) || enviando} title="Confirmar baixa" style={{ background: v > 0 ? T.green : T.line, color: v > 0 ? T.onColor : T.muted }} className="rounded-full w-8 h-8 flex items-center justify-center shrink-0 disabled:cursor-not-allowed">
+        <button onClick={confirmar} disabled={!(v > 0) || enviando} title="Confirmar baixa" style={{ background: v > 0 ? T.green : T.line, color: v > 0 ? T.onColor : T.muted }} className="rounded-full w-9 h-9 flex items-center justify-center shrink-0 disabled:cursor-not-allowed">
           <Check size={14} />
         </button>
-        <button onClick={() => setEditando(false)} title="Desistir" style={{ color: T.muted }} className="shrink-0"><X size={14} /></button>
+        <button onClick={() => setEditando(false)} title="Desistir" style={{ color: T.muted }} className="shrink-0 p-2"><X size={14} /></button>
       </div>
     );
   }
@@ -2118,7 +3286,7 @@ function BaixaControls({ parcela: p, onBaixar, onCancelar }) {
   return (
     <div className="flex items-center gap-2">
       {p.pago > 0 && (
-        <button onClick={() => setConfirmCancelar(true)} style={{ color: T.red }} className="flex items-center gap-1 text-xs whitespace-nowrap">
+        <button onClick={() => setConfirmCancelar(true)} style={{ color: T.red }} className="flex items-center gap-1 text-xs whitespace-nowrap py-2">
           <Undo2 size={12} /> Cancelar baixa
         </button>
       )}
@@ -2126,7 +3294,7 @@ function BaixaControls({ parcela: p, onBaixar, onCancelar }) {
         <button
           onClick={() => { setValor(String(Math.round(p.restante * 100) / 100)); setEditando(true); }}
           style={{ background: T.green, color: T.onColor }}
-          className="rounded-full px-3 py-1 text-xs font-medium whitespace-nowrap"
+          className="rounded-full px-4 py-2.5 text-xs font-medium whitespace-nowrap"
         >
           Baixar
         </button>
@@ -2167,7 +3335,7 @@ function ParcelasModal({ titulo, descricao, linhas: iniciais, onClose, onSave })
       <div style={CARD} className="relative w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl p-5 sm:p-6 max-h-[90dvh] overflow-y-auto">
         <div className="flex items-center justify-between mb-2">
           <h2 style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-xl font-semibold">{titulo}</h2>
-          <button onClick={onClose}><X size={20} style={{ color: T.muted }} /></button>
+          <button onClick={onClose} aria-label="Fechar" className="p-2 -m-2"><X size={20} style={{ color: T.muted }} /></button>
         </div>
         {descricao && <p style={{ color: T.muted }} className="text-sm mb-4">{descricao}</p>}
 
@@ -2241,8 +3409,8 @@ function PaymentRow({ payment, onEdit, onRemove }) {
       <div className="flex items-center gap-2">
         {payment.pendente && <Tag cor={T.goldSoft}>a enviar</Tag>}
         <span style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }}>{fmt(payment.valor)}</span>
-        <button onClick={() => setEditing(true)} style={{ color: T.muted }} title="Corrigir valor"><Pencil size={11} /></button>
-        <button onClick={() => setConfirmRemove(true)} style={{ color: T.red }} title="Cancelar este pagamento"><Undo2 size={12} /></button>
+        <button onClick={() => setEditing(true)} style={{ color: T.muted }} title="Corrigir valor" aria-label="Corrigir valor" className="p-2.5 -m-2.5"><Pencil size={11} /></button>
+        <button onClick={() => setConfirmRemove(true)} style={{ color: T.red }} title="Cancelar este pagamento" aria-label="Cancelar este pagamento" className="p-2.5 -m-2.5"><Undo2 size={12} /></button>
       </div>
       {confirmRemove && (
         <ConfirmModal
@@ -2260,6 +3428,49 @@ function PaymentRow({ payment, onEdit, onRemove }) {
   );
 }
 
+
+// cancelar assinatura: se ainda está nos 7 dias, a pessoa escolhe entre reembolso e ficar até o fim do período
+function CancelarModal({ previa, planoInfo, busy, onEscolher, onClose }) {
+  const d = previa.dados;
+  const aviso = planoInfo.usados > 10 ? ` Você tem ${planoInfo.usados} clientes: acima de 10 só dá para consultar, baixar e apagar até assinar de novo.` : "";
+  const btn = (cor, texto, modo) => (
+    <button onClick={() => onEscolher(modo)} disabled={busy} style={{ background: cor, color: T.onColor }} className="w-full rounded-full py-2.5 text-sm font-medium disabled:opacity-50">{busy ? "Aguarde…" : texto}</button>
+  );
+  return (
+    <div className="fixed inset-0 z-[60] flex items-center justify-center px-4">
+      <div onClick={() => { if (!busy) onClose(); }} className="absolute inset-0" style={OVERLAY} />
+      <div style={CARD} className="relative w-full max-w-sm rounded-2xl p-5 max-h-[90dvh] overflow-y-auto">
+        <p style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-lg font-semibold mb-1.5">Cancelar a assinatura?</p>
+        {!d ? (
+          <p style={{ color: T.muted }} className="text-sm mb-4">Consultando…</p>
+        ) : d.atrasada ? (
+          <>
+            <p style={{ color: T.muted }} className="text-sm mb-4">Você deixa de ser cobrado. Como o pagamento está em atraso, o plano Grátis (até 10 clientes) já vale agora.{aviso} Nenhum dado é apagado.</p>
+            <div className="space-y-2">{btn(T.red, "Cancelar assinatura", "fim_do_periodo")}</div>
+          </>
+        ) : d.reembolso?.elegivel ? (
+          <>
+            <p style={{ color: T.muted }} className="text-sm mb-3">Você assinou há poucos dias e ainda pode desistir <b>com reembolso até {dataBR(d.reembolso.ate)}</b>. Nenhum dado é apagado em nenhuma das opções.{aviso}</p>
+            <div className="space-y-2">
+              {btn(T.red, `Cancelar e receber ${fmt(d.reembolso.valor)} de volta`, "reembolsar")}
+              <p style={{ color: T.muted }} className="text-[11px] -mt-0.5 mb-1">O plano termina agora e você volta ao Grátis.</p>
+              {btn(T.goldSoft, d.validoAte ? `Cancelar e ficar até ${dataBR(d.validoAte)}` : "Cancelar assinatura", "fim_do_periodo")}
+              <p style={{ color: T.muted }} className="text-[11px] -mt-0.5">Sem reembolso. Não renova.</p>
+            </div>
+          </>
+        ) : (
+          <>
+            <p style={{ color: T.muted }} className="text-sm mb-4">
+              {d.validoAte ? `Você deixa de ser cobrado e continua com o plano ${planoInfo.plano.nome} até ${dataBR(d.validoAte)}, o fim do período que já pagou. Depois volta ao plano Grátis (até 10 clientes).` : `Você deixa de ser cobrado e volta ao plano Grátis (até 10 clientes).`} O prazo de 7 dias para reembolso já passou.{aviso} Nenhum dado é apagado.
+            </p>
+            <div className="space-y-2">{btn(T.red, "Cancelar assinatura", "fim_do_periodo")}</div>
+          </>
+        )}
+        <button onClick={onClose} disabled={busy} style={{ background: T.paperSoft, color: T.textPaper, border: `1px solid ${T.line}` }} className="w-full rounded-full py-2.5 text-sm font-medium mt-3 disabled:opacity-50">Manter assinatura</button>
+      </div>
+    </div>
+  );
+}
 
 function ConfirmModal({ title, message, onCancel, onConfirm, confirmLabel = "Remover", confirmColor = T.red, cancelLabel = "Cancelar", children }) {
   return (
@@ -2362,9 +3573,9 @@ function Hoje({ dados, onAbrirCliente, onBaixarParcela, onCancelarBaixa }) {
 
 function HojeStat({ label, value, color }) {
   return (
-    <div style={CARD} className="rounded-2xl p-3">
+    <div style={CARD} className="rounded-2xl p-2.5 min-[360px]:p-3">
       <div style={{ color: T.muted }} className="text-[10px] uppercase tracking-wide mb-1">{label}</div>
-      <div style={{ color: color || T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-sm sm:text-lg font-semibold tabular-nums truncate">{value}</div>
+      <div style={{ color: color || T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-[clamp(11px,3.4vw,14px)] sm:text-lg font-semibold tabular-nums truncate">{value}</div>
     </div>
   );
 }
@@ -2388,7 +3599,7 @@ function HojeRow({ item, isLast, onAbrir, onBaixar, onCancelar }) {
         {item.parcela ? (
           <BaixaControls parcela={item.parcela} onBaixar={onBaixar} onCancelar={onCancelar} />
         ) : (
-          <button onClick={onAbrir} style={{ color: T.goldSoft }} className="text-xs flex items-center gap-0.5">abrir <ChevronRight size={12} /></button>
+          <button onClick={onAbrir} style={{ color: T.goldSoft }} className="text-xs flex items-center gap-0.5 py-2.5 -my-2.5 pl-3">abrir <ChevronRight size={12} /></button>
         )}
       </div>
     </div>
@@ -2515,7 +3726,7 @@ function Caixa({ clients, onAbrirCliente }) {
     <div>
       <div className="flex flex-wrap gap-1.5 mb-3">
         {opcoes.map(([k, label]) => (
-          <button key={k} onClick={() => { setPeriodo(k); setDiaAberto(null); }} style={{ background: periodo === k ? T.gold : T.paper, color: periodo === k ? T.onColor : T.textInk, border: `1px solid ${periodo === k ? T.gold : T.line}` }} className="rounded-full px-3 py-1.5 text-xs font-medium">
+          <button key={k} onClick={() => { setPeriodo(k); setDiaAberto(null); }} style={{ background: periodo === k ? T.gold : T.paper, color: periodo === k ? T.onColor : T.textInk, border: `1px solid ${periodo === k ? T.gold : T.line}` }} className="rounded-full px-3.5 py-2 text-xs font-medium">
             {label}
           </button>
         ))}
@@ -2546,7 +3757,7 @@ function Caixa({ clients, onAbrirCliente }) {
         {dados.entradas.length} baixa{dados.entradas.length !== 1 ? "s" : ""} · {dados.saidas.length} empréstimo{dados.saidas.length !== 1 ? "s" : ""} novo{dados.saidas.length !== 1 ? "s" : ""}
         {dados.estornos.length > 0 && ` · ${dados.estornos.length} baixa${dados.estornos.length > 1 ? "s" : ""} cancelada${dados.estornos.length > 1 ? "s" : ""}`}
         {" · "}
-        <button onClick={exportar} style={{ color: T.goldSoft }} className="underline">exportar CSV</button>
+        <button onClick={exportar} style={{ color: T.goldSoft }} className="underline py-2.5">exportar CSV</button>
       </p>
 
       {dados.dias.length === 0 ? (
@@ -2618,7 +3829,7 @@ function NotifDropdown({ itens, onClose, onClickItem, onVerAgenda }) {
   return (
     <>
       <div onClick={onClose} className="fixed inset-0 z-40" />
-      <div style={{ ...CARD, border: `1px solid ${T.line}` }} className="absolute right-0 top-12 z-50 w-72 rounded-2xl overflow-hidden shadow-xl">
+      <div style={{ ...CARD, border: `1px solid ${T.line}` }} className="fixed inset-x-3 top-[calc(4.25rem+env(safe-area-inset-top))] sm:absolute sm:inset-x-auto sm:right-0 sm:top-12 z-50 sm:w-72 rounded-2xl overflow-hidden shadow-xl">
         <div style={{ borderBottom: `1px solid ${T.line}` }} className="px-4 py-3">
           <p style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-medium text-sm">Vencimentos de hoje e atrasados</p>
         </div>
@@ -2716,29 +3927,71 @@ O AGIOPAY é uma ferramenta de gestão financeira e de clientes: controle de rec
 Você é o único responsável pelas relações financeiras, contratos e cobranças que registra dentro do aplicativo, incluindo a legalidade das taxas de juros praticadas nas suas próprias operações com terceiros. O AGIOPAY apenas organiza informações que você mesmo insere.
 
 3. Dados e privacidade
-Seus dados ficam armazenados de forma isolada por conta (cada usuário só acessa os próprios registros). Não compartilhamos esses dados com terceiros. Você pode excluir sua conta e seus dados a qualquer momento.
+Seus dados ficam armazenados de forma isolada por conta (cada usuário só acessa os próprios registros). Não compartilhamos esses dados com terceiros. Veja também a Política de Privacidade. Você pode baixar tudo num backup a qualquer momento e pode excluir sua conta e seus dados quando quiser, em Minha conta. A exclusão apaga tudo de forma definitiva, sem como recuperar. Se você tiver uma assinatura paga, ela é cancelada na hora, sem reembolso (para reembolso, cancele a assinatura antes, dentro do prazo abaixo).
 
-4. Sem garantias
+4. Planos, pagamento, cancelamento e reembolso
+O plano Grátis permite até 10 clientes cadastrados. Os planos pagos (Básico, Profissional e Ilimitado) são mensais, sem fidelidade, e o valor aparece antes de você assinar. O pagamento é processado pelo Asaas, por PIX, cartão ou boleto; o AGIOPAY não guarda dados do seu cartão. O cartão renova sozinho; PIX e boleto precisam ser pagos todo mês.
+Você pode cancelar quando quiser, em Minha conta. Ao cancelar, você deixa de ser cobrado e continua com o plano até o fim do período que já pagou. Seus dados não são apagados.
+Reembolso: até 7 dias depois do primeiro pagamento você pode cancelar e receber o valor de volta (uma vez por conta). Nesse caso o plano termina na hora. Depois dos 7 dias, não há reembolso do período já pago.
+Se você ficar com mais clientes do que o seu plano permite (por exemplo, depois de cancelar ou atrasar), continua vendo, baixando e apagando seus dados, mas não cadastra nem altera nada até assinar um plano que comporte seus clientes ou apagar clientes.
+
+5. Sem garantias
 A ferramenta é fornecida "como está". Cálculos de juros e vencimentos são auxiliares — confira sempre os valores antes de tomar decisões financeiras importantes.
 
-5. Alterações
-Estes termos podem ser atualizados conforme o produto evolui.
+6. Alterações
+Estes termos podem ser atualizados conforme o produto evolui.${EMAIL_CONTATO ? `
+
+7. Contato
+Dúvidas, pedidos de reembolso que não deram certo e pedidos sobre seus dados: ${EMAIL_CONTATO}.` : ""}
 
 Este é um resumo funcional, não um parecer jurídico. Se você usa o AGIOPAY para fins comerciais, vale consultar um advogado sobre a legislação aplicável às suas operações.`;
 
-function TermsModal({ onClose }) {
+const POLITICA_TEXTO = `AGIOPAY — Política de Privacidade (resumo)
+
+1. Quem é responsável pelo quê
+Você, que usa o AGIOPAY, é quem decide quais dados de terceiros (seus clientes) registra: nome, telefone, CPF, endereço, empréstimos e pagamentos. O AGIOPAY só guarda e organiza esses dados para você, para o app funcionar. Registrar dados de outras pessoas exige base legal e transparência com elas: isso é responsabilidade sua.
+
+2. Quais dados guardamos
+- Da sua conta: nome, email e senha (a senha é guardada protegida, nunca em texto aberto).
+- Do seu uso: clientes, empréstimos, parcelas e pagamentos que você cadastra.
+- Da assinatura: o plano, a situação e os códigos do seu cadastro no Asaas. O CPF ou CNPJ que você informa para pagar vai direto ao Asaas e o AGIOPAY não o guarda. Dados de cartão ficam só no Asaas.
+
+3. Para que usamos
+Só para o app funcionar: mostrar e calcular os seus dados, cobrar a assinatura e enviar os emails de acesso e de recuperação de senha. Não vendemos seus dados nem usamos para publicidade.
+
+4. Serviços que participam
+Para funcionar, os dados passam por serviços de terceiros: Supabase (banco de dados e login), Vercel (hospedagem), Asaas (pagamentos) e o serviço que envia os emails de acesso. Alguns deles podem armazenar dados fora do Brasil.
+
+5. Segurança
+Cada conta só acessa os próprios dados (a separação é feita no banco de dados), a conexão é protegida e o acesso é por email e senha. Nenhum sistema é 100% seguro: use uma senha forte e só sua.
+
+6. Seus direitos
+Em Minha conta você pode baixar tudo (backup, planilha e PDF), corrigir seus dados e excluir sua conta e todos os seus dados de forma definitiva.${EMAIL_CONTATO ? ` Para outros pedidos sobre seus dados, escreva para ${EMAIL_CONTATO}.` : ""}
+
+7. Por quanto tempo guardamos
+Enquanto sua conta existir. Ao excluí-la, os dados são apagados. Cópias de segurança do provedor, se houver, são sobrescritas com o tempo.
+
+8. Cookies e rastreamento
+O app usa o armazenamento do navegador apenas para manter você conectado e lembrar preferências. Não usamos rastreadores de publicidade.
+
+9. Alterações
+Esta política pode ser atualizada conforme o produto evolui.
+
+Este é um resumo funcional, não um parecer jurídico. Se você usa o AGIOPAY para fins comerciais, vale consultar um advogado sobre a LGPD e as suas operações.`;
+
+function TermsModal({ onClose, titulo = "Termos de Uso", texto = TERMOS_TEXTO }) {
   return (
     <div className="fixed inset-0 z-[70] flex items-end sm:items-center justify-center px-4">
       <div onClick={onClose} className="absolute inset-0" style={OVERLAY} />
       <div style={CARD} className="relative w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl p-6 max-h-[85dvh] overflow-y-auto">
         <div className="flex items-center justify-between mb-4">
           <h2 style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-lg font-semibold flex items-center gap-2">
-            <FileText size={18} /> Termos de Uso
+            <FileText size={18} /> {titulo}
           </h2>
-          <button onClick={onClose}><X size={20} style={{ color: T.muted }} /></button>
+          <button onClick={onClose} aria-label="Fechar" className="p-2 -m-2"><X size={20} style={{ color: T.muted }} /></button>
         </div>
         <pre style={{ color: T.textPaper, fontFamily: "'Inter', system-ui, sans-serif", whiteSpace: "pre-wrap" }} className="text-sm leading-relaxed">
-          {TERMOS_TEXTO}
+          {texto}
         </pre>
         <button onClick={onClose} style={{ background: T.gold, color: T.onColor }} className="w-full rounded-full py-3 text-sm font-medium mt-5">
           Fechar
@@ -2769,16 +4022,18 @@ function AceitarTermosScreen({ onAccept }) {
           Antes de continuar
         </h1>
         <p style={{ color: T.muted }} className="text-sm text-center mb-5">
-          Pra usar o AGIOPAY, você precisa ler e aceitar os Termos de Uso.
+          Pra usar o AGIOPAY, você precisa ler e aceitar os Termos de Uso e a Política de Privacidade.
         </p>
 
         <pre style={{ color: T.textPaper, fontFamily: "'Inter', system-ui, sans-serif", whiteSpace: "pre-wrap", background: T.paperSoft, border: `1px solid ${T.line}` }} className="text-sm leading-relaxed rounded-xl p-4 mb-5">
           {TERMOS_TEXTO}
+
+{POLITICA_TEXTO}
         </pre>
 
         <label className="flex items-start gap-2 mb-5 select-none cursor-pointer">
           <input type="checkbox" checked={aceitou} onChange={(e) => setAceitou(e.target.checked)} className="mt-0.5" />
-          <span style={{ color: T.textPaper }} className="text-sm">Li e aceito os Termos de Uso do AGIOPAY</span>
+          <span style={{ color: T.textPaper }} className="text-sm">Li e aceito os Termos de Uso e a Política de Privacidade do AGIOPAY</span>
         </label>
 
         <button disabled={!aceitou || busy} onClick={confirmar} style={{ background: aceitou ? T.gold : T.line, color: aceitou ? T.onColor : T.muted }} className="w-full rounded-full py-3 text-sm font-medium disabled:opacity-60">
@@ -2792,22 +4047,213 @@ function AceitarTermosScreen({ onAccept }) {
 // Tela de login. Não existe cadastro público: as contas são criadas pelo
 // painel /admin. O "esqueci minha senha" só aparece na tela de login do
 // /admin (pra você, dono); quem usa o app pede uma senha nova pra você.
-function AuthScreen({ permitirEsqueci = false }) {
-  const [mode, setMode] = useState("login"); // login | esqueci
+// ---- página pública (antes do login): Entrar, Planos e Sobre ----
+function PlanosPublico({ planos, onComecar, onEntrar }) {
+  const faq = [
+    ["O que conta como cliente?", "Cada pessoa cadastrada na aba Clientes. Os empréstimos e pagamentos dela não contam a mais."],
+    ["E se eu passar do limite do plano?", "Você não perde nada. Continua vendo, baixando e apagando seus dados. Para cadastrar mais clientes, escolha um plano maior."],
+    ["Posso trocar de plano?", "Sim, em Minha conta, quando quiser. O limite novo vale na hora e o valor novo vale a partir da próxima cobrança."],
+    ["Posso cancelar? E reembolso?", "Sim, sozinho, em Minha conta. Até 7 dias depois do primeiro pagamento você cancela e recebe o valor de volta. Depois disso, cancela e continua com o plano até o fim do período pago, sem renovar. Em qualquer caso, nenhum dado é apagado."],
+    ["Como eu pago?", "Por PIX, cartão ou boleto, pelo Asaas. O PIX aparece dentro do próprio app. O cartão renova sozinho; PIX e boleto você paga todo mês. O AGIOPAY não vê nem guarda os dados do seu cartão."],
+    ["Já tenho um backup com muitos clientes.", "Ao restaurar, o AGIOPAY confere o tamanho do arquivo antes de gravar e sugere o plano certo. Nada é gravado até você escolher."],
+  ];
+  return (
+    <div className="max-w-5xl mx-auto px-4 sm:px-6 py-8 sm:py-12">
+      <h1 style={{ fontFamily: FONT_DISPLAY, color: T.textInk, letterSpacing: "-0.02em" }} className="text-2xl sm:text-4xl font-extrabold">Planos simples, pelo número de clientes</h1>
+      <p style={{ color: T.muted }} className="mt-2 text-sm sm:text-base max-w-2xl">Todos os planos têm todos os recursos. Só muda quantos clientes você pode ter cadastrados. Comece grátis e suba de plano quando precisar. Sem fidelidade.</p>
+
+      <div className="mt-7 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        {planos.map((pl) => (
+          <div key={pl.id} style={CARD} className="rounded-2xl p-5 flex flex-col">
+            <p style={{ color: T.textPaper, fontFamily: FONT_DISPLAY }} className="font-bold text-lg">{pl.nome}</p>
+            <p style={{ color: T.textPaper, fontFamily: FONT_DISPLAY }} className="mt-2 text-3xl font-extrabold tabular-nums">
+              {pl.valor > 0 ? fmt(pl.valor) : "R$ 0"}<span style={{ color: T.muted }} className="text-sm font-medium">{pl.valor > 0 ? " /mês" : ""}</span>
+            </p>
+            <p style={{ color: T.goldSoft }} className="mt-1 text-sm font-medium">{rotuloLimite(pl)}</p>
+            <button onClick={onComecar} style={{ background: pl.valor > 0 ? T.paperSoft : T.gold, color: pl.valor > 0 ? T.textPaper : T.onColor, border: `1px solid ${pl.valor > 0 ? T.line : T.gold}` }} className="mt-5 w-full rounded-full py-2.5 text-sm font-medium">
+              {pl.valor > 0 ? "Criar conta e escolher" : "Começar grátis"}
+            </button>
+          </div>
+        ))}
+      </div>
+      <p style={{ color: T.muted }} className="mt-3 text-xs">Para assinar um plano pago você cria a conta grátis primeiro e escolhe o plano dentro do app, na hora que precisar.</p>
+
+      <h2 style={{ fontFamily: FONT_DISPLAY, color: T.textInk }} className="mt-10 text-xl font-bold">Perguntas frequentes</h2>
+      <div className="mt-3 grid gap-3 sm:grid-cols-2">
+        {faq.map(([q, a]) => (
+          <div key={q} style={CARD} className="rounded-2xl p-4">
+            <p style={{ color: T.textPaper }} className="font-semibold text-sm">{q}</p>
+            <p style={{ color: T.muted }} className="mt-1 text-sm">{a}</p>
+          </div>
+        ))}
+      </div>
+      <p style={{ color: T.muted }} className="mt-6 text-sm">Já tem conta? <button onClick={onEntrar} style={{ color: T.goldSoft }} className="underline font-medium py-2">Entrar</button></p>
+    </div>
+  );
+}
+
+function SobrePublico({ onComecar, onPlanos }) {
+  const recursos = [
+    [Sun, "Hoje", "Veja de manhã quem você precisa cobrar hoje e quem já está atrasado."],
+    [Users, "Clientes e empréstimos", "Telefone, garantia e observações. CPF e endereço são opcionais."],
+    [CalendarClock, "Vários jeitos de cobrar", "Pagamento único, juros por dia, parcelado mensal e pagamento diário com valor fixo."],
+    [CheckCheck, "Baixas e estornos", "Pagamento parcial vale: o que faltou continua na conta. Se errar, cancele a baixa e o motivo fica registrado."],
+    [Wallet, "Caixa e Resumo", "Quanto entrou, quanto falta entrar e como sua carteira evolui mês a mês."],
+    [WifiOff, "Funciona na rua", "Dê baixa mesmo sem internet. Quando o sinal voltar, o AGIOPAY envia tudo."],
+    [FileDown, "Relatórios", "Dossiê do cliente e relatório em PDF, e planilha (CSV) de tudo."],
+    [HardDriveDownload, "Backup seu", "Baixe tudo num arquivo e restaure quando quiser."],
+  ];
+  const passos = [
+    ["1", "Crie sua conta grátis", "Só nome, email e senha. Sem cartão."],
+    ["2", "Cadastre clientes e empréstimos", "Um a um, ou importe uma planilha ou um backup que você já tenha."],
+    ["3", "Abra a aba Hoje", "Ela mostra quem cobrar. Dê baixa em um toque quando receber."],
+  ];
+  const seguranca = [
+    "Cada conta só enxerga os próprios dados. A separação é feita no banco de dados, não só na tela.",
+    "A conexão é protegida (HTTPS) e o acesso é por email e senha, que você troca quando quiser.",
+    "O pagamento é feito no Asaas. O AGIOPAY não vê nem guarda os dados do seu cartão.",
+    "Seus dados são seus: baixe tudo num backup, em planilha ou em PDF, e exclua sua conta e seus dados quando quiser.",
+    "Se o pagamento atrasar, nada é apagado. Você continua vendo e baixando os seus dados.",
+    "Antes de restaurar um backup ou importar uma planilha, o app confere se cabe no seu plano e avisa antes de gravar.",
+  ];
+  return (
+    <div className="max-w-5xl mx-auto px-4 sm:px-6 py-8 sm:py-12">
+      <h1 style={{ fontFamily: FONT_DISPLAY, color: T.textInk, letterSpacing: "-0.02em" }} className="text-3xl sm:text-5xl font-extrabold leading-tight">
+        Seu livro-caixa de empréstimos,<br /><span style={{ color: T.goldSoft }}>sem caderno.</span>
+      </h1>
+      <p style={{ color: T.muted }} className="mt-3 text-sm sm:text-base max-w-2xl">O AGIOPAY organiza seus clientes, parcelas, juros e pagamentos. Você sabe quem cobrar hoje, quanto falta entrar e o que está atrasado, no celular ou no computador.</p>
+      <div className="mt-5 flex flex-wrap gap-3">
+        <button onClick={onComecar} style={{ background: T.gold, color: T.onColor }} className="rounded-full px-6 py-3 text-sm font-semibold">Criar conta grátis</button>
+        <button onClick={onPlanos} style={{ ...CARD, color: T.textPaper }} className="rounded-full px-6 py-3 text-sm font-medium">Ver planos</button>
+      </div>
+
+      <h2 style={{ fontFamily: FONT_DISPLAY, color: T.textInk }} className="mt-10 text-xl font-bold">O que você faz no AGIOPAY</h2>
+      <div className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+        {recursos.map(([Icon, titulo, texto]) => (
+          <div key={titulo} style={CARD} className="rounded-2xl p-4">
+            <span style={{ background: T.goldTint, color: T.goldSoft }} className="w-9 h-9 rounded-xl flex items-center justify-center"><Icon size={18} /></span>
+            <p style={{ color: T.textPaper }} className="mt-3 font-semibold text-sm">{titulo}</p>
+            <p style={{ color: T.muted }} className="mt-1 text-sm">{texto}</p>
+          </div>
+        ))}
+      </div>
+
+      <h2 style={{ fontFamily: FONT_DISPLAY, color: T.textInk }} className="mt-10 text-xl font-bold">Como começar</h2>
+      <div className="mt-3 grid gap-3 sm:grid-cols-3">
+        {passos.map(([n, titulo, texto]) => (
+          <div key={n} style={CARD} className="rounded-2xl p-4 flex gap-3">
+            <span style={{ background: T.gold, color: T.onColor }} className="w-8 h-8 rounded-full flex items-center justify-center text-sm font-bold shrink-0">{n}</span>
+            <div><p style={{ color: T.textPaper }} className="font-semibold text-sm">{titulo}</p><p style={{ color: T.muted }} className="mt-0.5 text-sm">{texto}</p></div>
+          </div>
+        ))}
+      </div>
+
+      <h2 style={{ fontFamily: FONT_DISPLAY, color: T.textInk }} className="mt-10 text-xl font-bold flex items-center gap-2"><ShieldCheck size={20} style={{ color: T.goldSoft }} /> Segurança e controle são seus</h2>
+      <ul style={CARD} className="mt-3 rounded-2xl p-4 sm:p-5 grid gap-3">
+        {seguranca.map((t) => (
+          <li key={t} className="flex gap-2.5 text-sm" style={{ color: T.textPaper }}>
+            <Check size={16} style={{ color: T.green }} className="mt-0.5 shrink-0" /> <span>{t}</span>
+          </li>
+        ))}
+      </ul>
+
+      <div style={{ background: T.goldTint, border: `1px solid ${T.line}` }} className="mt-10 rounded-2xl p-5 sm:p-6 flex flex-wrap items-center justify-between gap-3">
+        <p style={{ color: T.textPaper, fontFamily: FONT_DISPLAY }} className="font-bold text-lg">Grátis até 10 clientes. Sem cartão.</p>
+        <button onClick={onComecar} style={{ background: T.gold, color: T.onColor }} className="rounded-full px-6 py-3 text-sm font-semibold">Criar conta grátis</button>
+      </div>
+    </div>
+  );
+}
+
+function Publico() {
+  const abas = [["entrar", "Entrar"], ["planos", "Planos"], ["sobre", "Sobre"]];
+  const inicial = (() => { try { const h = window.location.hash.replace("#", ""); return abas.some(([k]) => k === h) ? h : "entrar"; } catch { return "entrar"; } })();
+  const [aba, setAba] = useState(inicial);
+  const [modoEntrar, setModoEntrar] = useState("login");
+  const [planos, setPlanos] = useState(PLANOS_PADRAO);
+  // links diretos: /#termos e /#privacidade abrem os textos (úteis para citar em outros serviços)
+  const legalDoEndereco = () => { try { const h = window.location.hash.replace("#", ""); return h === "termos" ? "termos" : h === "privacidade" ? "politica" : null; } catch { return null; } };
+  const [legal, setLegal] = useState(legalDoEndereco); // null | "termos" | "politica"
+  useEffect(() => {
+    fetch("/api/planos")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((j) => { if (Array.isArray(j?.planos) && j.planos.length) setPlanos(j.planos); })
+      .catch(() => {});
+  }, []);
+  // abrir um link com #planos ou #sobre com a página já aberta também troca a aba
+  useEffect(() => {
+    const aoMudar = () => {
+      const h = window.location.hash.replace("#", "");
+      if (h === "planos" || h === "sobre") setAba(h);
+      const l = legalDoEndereco();
+      if (l) setLegal(l);
+    };
+    window.addEventListener("hashchange", aoMudar);
+    return () => window.removeEventListener("hashchange", aoMudar);
+  }, []);
+  const ir = (k, modo = "login") => {
+    setModoEntrar(modo);
+    setAba(k);
+    try { window.history.replaceState(null, "", k === "entrar" ? window.location.pathname + window.location.search : `#${k}`); } catch { /* sem histórico: tudo bem */ }
+    window.scrollTo?.(0, 0);
+  };
+  return (
+    <div style={{ background: T.ink, fontFamily: "'Inter', system-ui, sans-serif" }} className="min-h-[100dvh] w-full flex flex-col">
+      <header style={{ background: T.paper, borderBottom: `1px solid ${T.line}`, paddingTop: "env(safe-area-inset-top)" }} className="sticky top-0 z-40">
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+          <Logo />
+          <nav aria-label="Páginas" className="w-full sm:w-auto grid grid-cols-3 sm:flex gap-1 rounded-full p-1" style={{ background: T.paperSoft, border: `1px solid ${T.line}` }}>
+            {abas.map(([k, nome]) => (
+              <button key={k} onClick={() => ir(k)} aria-current={aba === k ? "page" : undefined} style={{ background: aba === k ? T.gold : "transparent", color: aba === k ? T.onColor : T.textPaper }} className="rounded-full px-4 min-h-[40px] text-sm font-medium">
+                {nome}
+              </button>
+            ))}
+          </nav>
+        </div>
+      </header>
+      {aba === "entrar" && <AuthScreen key={modoEntrar} embutido permitirEsqueci permitirCadastro modoInicial={modoEntrar} />}
+      {aba === "planos" && <PlanosPublico planos={planos} onComecar={() => ir("entrar", "cadastro")} onEntrar={() => ir("entrar")} />}
+      {aba === "sobre" && <SobrePublico onComecar={() => ir("entrar", "cadastro")} onPlanos={() => ir("planos")} />}
+      {aba !== "entrar" && (
+        <footer style={{ color: T.muted, borderTop: `1px solid ${T.line}` }} className="mt-auto max-w-5xl w-full mx-auto px-4 sm:px-6 py-5 text-xs flex flex-wrap items-center gap-x-4 gap-y-1">
+          <span>© {new Date().getFullYear()} AGIOPAY</span>
+          <button onClick={() => setLegal("termos")} className="underline py-2">Termos de Uso</button>
+          <button onClick={() => setLegal("politica")} className="underline py-2">Política de Privacidade</button>
+          {EMAIL_CONTATO && <a href={`mailto:${EMAIL_CONTATO}`} className="underline py-2">{EMAIL_CONTATO}</a>}
+        </footer>
+      )}
+      {legal === "termos" && <TermsModal onClose={() => setLegal(null)} />}
+      {legal === "politica" && <TermsModal titulo="Política de Privacidade" texto={POLITICA_TEXTO} onClose={() => setLegal(null)} />}
+    </div>
+  );
+}
+
+function AuthScreen({ permitirEsqueci = false, permitirCadastro = false, embutido = false, modoInicial = "login" }) {
+  const [mode, setMode] = useState(modoInicial); // login | esqueci | cadastro
+  const [nome, setNome] = useState("");
+  const [aceitou, setAceitou] = useState(false);
   const [email, setEmail] = useState("");
   const [senha, setSenha] = useState("");
   const [showSenha, setShowSenha] = useState(false);
   const [showTermos, setShowTermos] = useState(false);
+  const [showPolitica, setShowPolitica] = useState(false);
   const [err, setErr] = useState("");
-  const [info, setInfo] = useState("");
+  const [info, setInfo] = useState(() => {
+    try {
+      if (sessionStorage.getItem("agiopay_conta_excluida")) { sessionStorage.removeItem("agiopay_conta_excluida"); return "Sua conta e todos os seus dados foram excluídos."; }
+    } catch { /* sem armazenamento: só não mostra o aviso */ }
+    return "";
+  });
   const [busy, setBusy] = useState(false);
 
   const emailValido = /\S+@\S+\.\S+/.test(email);
 
   const faltando = [];
-  if (mode === "login") {
+  if (mode === "login" || mode === "cadastro") {
+    if (mode === "cadastro" && nome.trim().length < 2) faltando.push("nome");
     if (!emailValido) faltando.push("email válido");
     if (senha.length < 6) faltando.push("senha com pelo menos 6 caracteres");
+    if (mode === "cadastro" && !aceitou) faltando.push("aceitar os Termos de Uso e a Política de Privacidade");
   } else {
     if (!emailValido) faltando.push("email válido");
   }
@@ -2822,6 +4268,14 @@ function AuthScreen({ permitirEsqueci = false }) {
       if (mode === "login") {
         const { error } = await supabase.auth.signInWithPassword({ email: email.trim().toLowerCase(), password: senha });
         if (error) setErr(traduzErro(error.message));
+      } else if (mode === "cadastro") {
+        const { data, error } = await supabase.auth.signUp({
+          email: email.trim().toLowerCase(),
+          password: senha,
+          options: { data: { nome: nome.trim() }, emailRedirectTo: window.location.origin },
+        });
+        if (error) setErr(traduzErro(error.message));
+        else if (!data?.session) setInfo("Conta criada! Enviamos um link de confirmação para o seu email. Confirme e depois entre aqui. Confira também o spam.");
       } else if (mode === "esqueci") {
         const { error } = await supabase.auth.resetPasswordForEmail(email.trim().toLowerCase(), {
           redirectTo: window.location.origin + window.location.pathname,
@@ -2837,10 +4291,10 @@ function AuthScreen({ permitirEsqueci = false }) {
   };
 
   return (
-    <div style={{ background: T.ink, fontFamily: "'Inter', system-ui, sans-serif" }} className="min-h-[100dvh] w-full lg:grid lg:grid-cols-2">
+    <div style={{ background: T.ink, fontFamily: "'Inter', system-ui, sans-serif" }} className={`${embutido ? "flex-1" : "min-h-[100dvh]"} w-full lg:grid lg:grid-cols-2`}>
       {/* painel da marca (desktop) */}
       <div style={{ background: `radial-gradient(circle at 20% 10%, #134E48 0%, ${T.nav} 55%)` }} className="hidden lg:flex flex-col justify-between p-12 xl:p-16">
-        <Logo escuro grande />
+        {embutido ? <span /> : <Logo escuro grande />}
         <div className="max-w-md">
           <h2 style={{ fontFamily: FONT_DISPLAY, color: T.navText, letterSpacing: "-0.02em" }} className="text-4xl xl:text-5xl font-extrabold leading-tight">
             Seu livro-caixa,<br /><span style={{ color: T.navAccent }}>sem caderno.</span>
@@ -2861,15 +4315,21 @@ function AuthScreen({ permitirEsqueci = false }) {
         <p style={{ color: T.navMuted }} className="text-xs">© {new Date().getFullYear()} AGIOPAY</p>
       </div>
 
-      <div className="min-h-[100dvh] flex flex-col items-center justify-center px-4 py-10">
-      <div className="lg:hidden mb-7"><Logo grande /></div>
+      <div className={`${embutido ? "py-8" : "min-h-[100dvh] py-10"} flex flex-col items-center justify-center px-4`}>
+      {!embutido && <div className="lg:hidden mb-7"><Logo grande /></div>}
       <div style={CARD} className="w-full max-w-sm rounded-3xl p-7 sm:p-8">
         <h1 style={{ fontFamily: FONT_DISPLAY, color: T.textPaper, letterSpacing: "-0.02em" }} className="text-2xl font-bold">
-          {mode === "login" ? "Entrar" : "Recuperar senha"}
+          {mode === "login" ? "Entrar" : mode === "cadastro" ? "Criar conta" : "Recuperar senha"}
         </h1>
         <p style={{ color: T.muted }} className="text-sm mt-1 mb-6">
-          {mode === "login" ? "Use o email e a senha que você recebeu." : "Mandamos um link pro seu email."}
+          {mode === "login" ? "Use o seu email e a sua senha." : mode === "cadastro" ? "Grátis até 10 clientes. Para ter mais, é só escolher um plano depois." : "Mandamos um link pro seu email."}
         </p>
+
+        {mode === "cadastro" && (
+          <Field label="Seu nome">
+            <input style={inputStyle} type="text" className="w-full rounded-lg px-3 py-2.5 text-sm outline-none" value={nome} onChange={(e) => setNome(e.target.value)} placeholder="Como quer ser chamado" autoComplete="name" />
+          </Field>
+        )}
 
         <Field label="Email">
           <input style={inputStyle} type="email" className="w-full rounded-lg px-3 py-2.5 text-sm outline-none" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="voce@email.com" autoComplete="email" onKeyDown={(e) => e.key === "Enter" && mode === "esqueci" && submit()} />
@@ -2885,10 +4345,10 @@ function AuthScreen({ permitirEsqueci = false }) {
                 value={senha}
                 onChange={(e) => setSenha(e.target.value)}
                 placeholder="mínimo 6 caracteres"
-                autoComplete="current-password"
+                autoComplete={mode === "cadastro" ? "new-password" : "current-password"}
                 onKeyDown={(e) => e.key === "Enter" && submit()}
               />
-              <button type="button" onClick={() => setShowSenha((s) => !s)} className="absolute right-3 top-1/2 -translate-y-1/2" style={{ color: T.muted }}>
+              <button type="button" onClick={() => setShowSenha((s) => !s)} aria-label="Mostrar ou esconder a senha" className="absolute right-1 top-1/2 -translate-y-1/2 p-2.5" style={{ color: T.muted }}>
                 {showSenha ? <EyeOff size={16} /> : <Eye size={16} />}
               </button>
             </div>
@@ -2901,40 +4361,88 @@ function AuthScreen({ permitirEsqueci = false }) {
           </button>
         )}
 
+        {mode === "cadastro" && (
+          <label className="flex items-start gap-2 mb-4 text-xs cursor-pointer" style={{ color: T.muted }}>
+            <input type="checkbox" checked={aceitou} onChange={(e) => setAceitou(e.target.checked)} className="w-4 h-4 mt-0.5 shrink-0 accent-[#3E6B4C]" />
+            <span>
+              Li e aceito os{" "}
+              <button type="button" onClick={() => setShowTermos(true)} className="underline" style={{ color: T.goldSoft }}>Termos de Uso</button>{" "}e a{" "}
+              <button type="button" onClick={() => setShowPolitica(true)} className="underline" style={{ color: T.goldSoft }}>Política de Privacidade</button>.
+            </span>
+          </label>
+        )}
+
         {err && <p style={{ color: T.red }} className="text-xs mb-3 text-center">{err}</p>}
         {info && <p style={{ color: T.green }} className="text-xs mb-3 text-center">{info}</p>}
 
         <SubmitButton
           valid={valid}
           busy={busy}
-          label={mode === "login" ? "Entrar" : "Enviar link de redefinição"}
+          label={mode === "login" ? "Entrar" : mode === "cadastro" ? "Criar conta" : "Enviar link de redefinição"}
           busyLabel="Aguarda…"
           missing={faltando.join(", ")}
           onClick={submit}
         />
 
-        {mode === "esqueci" ? (
-          <button onClick={() => { setMode("login"); setErr(""); setInfo(""); }} className="w-full text-center text-xs mt-4" style={{ color: T.goldSoft }}>
-            Voltar para o login
+        {mode !== "login" ? (
+          <button onClick={() => { setMode("login"); setErr(""); setInfo(""); }} className="w-full text-center text-xs mt-4 py-2" style={{ color: T.goldSoft }}>
+            Já tenho conta: voltar para o login
+          </button>
+        ) : permitirCadastro ? (
+          <button onClick={() => { setMode("cadastro"); setErr(""); setInfo(""); }} className="w-full text-center text-xs mt-4 py-2" style={{ color: T.goldSoft }}>
+            Não tem conta? <b>Criar conta grátis</b>
           </button>
         ) : (
           <p style={{ color: T.muted }} className="text-center text-xs mt-4">Esqueceu a senha? Fale com quem te deu acesso ao AGIOPAY.</p>
         )}
 
-        <button onClick={() => setShowTermos(true)} className="w-full text-center text-[11px] mt-3 flex items-center justify-center gap-1" style={{ color: T.muted }}>
+        <button onClick={() => setShowTermos(true)} className="w-full text-center text-[11px] mt-1 py-2.5 flex items-center justify-center gap-1" style={{ color: T.muted }}>
           <FileText size={11} /> Ver Termos de Uso
         </button>
+        <button onClick={() => setShowPolitica(true)} className="w-full text-center text-[11px] py-1.5 flex items-center justify-center gap-1" style={{ color: T.muted }}>
+          <ShieldCheck size={11} /> Ver Política de Privacidade
+        </button>
+        {EMAIL_CONTATO && <a href={`mailto:${EMAIL_CONTATO}`} className="block w-full text-center text-[11px] py-1.5" style={{ color: T.muted }}>Fale com a gente: {EMAIL_CONTATO}</a>}
       </div>
       </div>
 
       {showTermos && <TermsModal onClose={() => setShowTermos(false)} />}
+      {showPolitica && <TermsModal titulo="Política de Privacidade" texto={POLITICA_TEXTO} onClose={() => setShowPolitica(false)} />}
     </div>
   );
 }
 
-function AccountModal({ user, nomeUsuario, online, backupBusy, ultimoBackup, onBaixarBackup, onRestaurarBackup, onClose, onUpdated }) {
+function AccountModal({ user, nomeUsuario, online, backupBusy, ultimoBackup, onBaixarBackup, onRestaurarBackup, onClose, onUpdated, planoInfo, onVerPlanos, onAtualizarPlano, onCancelarPlano, onPreviaCancelar, onExcluirConta }) {
+  const [showTabela, setShowTabela] = useState(false);
   const [arquivoRestaurar, setArquivoRestaurar] = useState(null);
   const [msgBackup, setMsgBackup] = useState(null); // { ok } | { erro }
+  const [previa, setPrevia] = useState(null); // null | { dados } (cancelar assinatura aberto)
+  const [busyCancelar, setBusyCancelar] = useState(false);
+  const [legal, setLegal] = useState(null); // null | "termos" | "politica"
+  const [abrirExcluir, setAbrirExcluir] = useState(false);
+  const [textoExcluir, setTextoExcluir] = useState("");
+  const [busyExcluir, setBusyExcluir] = useState(false);
+  const [erroExcluir, setErroExcluir] = useState("");
+  const abrirCancelar = async () => {
+    setMsgPlano(null);
+    setPrevia({ dados: null });
+    const r = await onPreviaCancelar();
+    if (r.erro) { setPrevia(null); setMsgPlano({ erro: r.erro }); } else setPrevia({ dados: r.dados });
+  };
+  const escolherCancelar = async (modo) => {
+    setBusyCancelar(true);
+    const r = await onCancelarPlano(modo);
+    setBusyCancelar(false);
+    setPrevia(null);
+    setMsgPlano(r);
+  };
+  const excluirTudo = async () => {
+    setBusyExcluir(true);
+    setErroExcluir("");
+    const r = await onExcluirConta();
+    if (r?.erro) { setBusyExcluir(false); setErroExcluir(r.erro); }
+  };
+  const [msgPlano, setMsgPlano] = useState(null); // { ok } | { erro }
   const [nome, setNome] = useState(nomeUsuario || "");
   const [novaSenha, setNovaSenha] = useState("");
   const [confirmSenha, setConfirmSenha] = useState("");
@@ -2990,20 +4498,46 @@ function AccountModal({ user, nomeUsuario, online, backupBusy, ultimoBackup, onB
           <h2 style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-xl font-semibold flex items-center gap-2">
             <UserCircle size={20} /> Minha conta
           </h2>
-          <button onClick={onClose}><X size={20} style={{ color: T.muted }} /></button>
+          <button onClick={onClose} aria-label="Fechar" className="p-2 -m-2"><X size={20} style={{ color: T.muted }} /></button>
         </div>
 
         <p style={{ color: T.muted }} className="text-xs uppercase tracking-wide mb-1">Email</p>
         <p style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-sm mb-5">{user.email}</p>
 
-        <Field label="Nome de usuário">
-          <input style={inputStyle} className="w-full rounded-lg px-3 py-2.5 text-sm outline-none" value={nome} onChange={(e) => setNome(e.target.value)} />
-        </Field>
-        {errNome && <p style={{ color: T.red }} className="text-xs mb-2">{errNome}</p>}
-        {msgNome && <p style={{ color: T.green }} className="text-xs mb-2">{msgNome}</p>}
-        <div className="mb-6">
-          <SubmitButton valid={nomeValido} busy={busyNome} label="Salvar nome" busyLabel="Salvando…" missing="nome" onClick={salvarNome} />
-        </div>
+        {planoInfo?.conhecida && (
+          <div style={{ borderTop: `1px solid ${T.line}` }} className="pt-5 mb-6">
+            <p style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-medium mb-1">Meu plano</p>
+            <p style={{ color: T.textPaper }} className="text-sm">
+              <b>{planoInfo.liberada ? "Conta liberada" : planoInfo.plano.nome}</b>
+              {planoInfo.pagante && planoInfo.plano.valor > 0 ? ` · ${fmt(planoInfo.plano.valor)}/mês` : ""}
+            </p>
+            {planoInfo.limite != null ? (
+              <>
+                <div style={{ background: T.paperSoft, border: `1px solid ${T.line}` }} className="h-2 rounded-full overflow-hidden my-2">
+                  <div style={{ width: `${Math.min(100, (planoInfo.usados / planoInfo.limite) * 100)}%`, background: planoInfo.excedeu ? T.red : planoInfo.perto ? T.goldSoft : T.green }} className="h-full rounded-full" />
+                </div>
+                <p style={{ color: planoInfo.excedeu ? T.red : T.muted }} className="text-xs mb-3">{planoInfo.usados} de {planoInfo.limite} clientes</p>
+              </>
+            ) : (
+              <p style={{ color: T.muted }} className="text-xs mb-3">{planoInfo.liberada ? "Clientes ilimitados, sem cobrança." : `Clientes ilimitados (${planoInfo.usados} cadastrados).`}</p>
+            )}
+            {planoInfo.status === "atrasada" && <p style={{ color: T.red }} className="text-xs mb-3">Pagamento em atraso: enquanto isso vale o plano Grátis.</p>}
+            {planoInfo.cancelando && <p style={{ color: T.amber }} className="text-xs mb-3">Assinatura cancelada: o plano {planoInfo.plano.nome} vale até {dataBR(planoInfo.validoAte)}. Depois disso volta ao Grátis. Você pode reativar quando quiser.</p>}
+            {msgPlano?.ok && !planoInfo.cancelando && <p style={{ color: T.green }} className="text-xs mb-3">{msgPlano.ok}</p>}
+            {msgPlano?.erro && <p style={{ color: T.red }} className="text-xs mb-3">{msgPlano.erro}</p>}
+            {!planoInfo.liberada && (
+              <div className="flex flex-wrap items-center gap-3">
+                <button onClick={onVerPlanos} style={{ background: T.green, color: T.onColor }} className="rounded-full px-4 py-2.5 text-xs font-medium">{planoInfo.pagante ? "Mudar de plano" : planoInfo.cancelando ? "Reativar" : "Ver planos"}</button>
+                <button onClick={onAtualizarPlano} style={{ color: T.muted }} className="text-xs underline py-2.5">Já paguei? Atualizar</button>
+                {planoInfo.podeCancelar && <button onClick={abrirCancelar} style={{ color: T.red }} className="text-xs underline py-2.5">Cancelar assinatura</button>}
+              </div>
+            )}
+          </div>
+        )}
+
+        {previa && <CancelarModal previa={previa} planoInfo={planoInfo} busy={busyCancelar} onEscolher={escolherCancelar} onClose={() => setPrevia(null)} />}
+
+        {planoInfo?.liberada && <DiagnosticoCobranca />}
 
         <div style={{ borderTop: `1px solid ${T.line}` }} className="pt-5 mb-6">
           <p style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-medium mb-1 flex items-center gap-2"><HardDriveDownload size={16} /> Backup</p>
@@ -3012,10 +4546,10 @@ function AccountModal({ user, nomeUsuario, online, backupBusy, ultimoBackup, onB
             {" "}Último backup: <b>{ultimoBackup ? new Date(ultimoBackup).toLocaleDateString("pt-BR") : "nunca"}</b>.
           </p>
           <div className="flex flex-wrap gap-2">
-            <button onClick={onBaixarBackup} disabled={!online || backupBusy} style={{ background: T.green, color: T.onColor }} className="rounded-full px-4 py-2 text-xs font-medium disabled:opacity-50">
+            <button onClick={onBaixarBackup} disabled={!online || backupBusy} style={{ background: T.green, color: T.onColor }} className="rounded-full px-4 py-2.5 text-xs font-medium disabled:opacity-50">
               {backupBusy ? "Aguarde…" : "Baixar backup"}
             </button>
-            <label style={{ background: T.paperSoft, color: T.textPaper, border: `1px solid ${T.line}`, opacity: !online || backupBusy ? 0.5 : 1 }} className="rounded-full px-4 py-2 text-xs font-medium cursor-pointer">
+            <label style={{ background: T.paperSoft, color: T.textPaper, border: `1px solid ${T.line}`, opacity: !online || backupBusy ? 0.5 : 1 }} className="rounded-full px-4 py-2.5 text-xs font-medium cursor-pointer">
               Restaurar de um backup
               <input
                 type="file"
@@ -3043,6 +4577,25 @@ function AccountModal({ user, nomeUsuario, online, backupBusy, ultimoBackup, onB
           />
         )}
 
+        <div style={{ borderTop: `1px solid ${T.line}` }} className="pt-5 mb-6">
+          <p style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-medium mb-1">Tabela de cobrança</p>
+          <p style={{ color: T.muted }} className="text-xs mb-3">Monte uma tabela de valor × vezes × parcela para mostrar ao cliente. Dá para baixar como imagem ou copiar o texto.</p>
+          <button onClick={() => setShowTabela(true)} style={{ background: T.green, color: T.onColor }} className="rounded-full px-4 py-2.5 text-xs font-medium">Abrir tabela</button>
+          {showTabela && <TabelaCobranca onClose={() => setShowTabela(false)} />}
+        </div>
+
+        <div style={{ borderTop: `1px solid ${T.line}` }} className="pt-5 mb-6">
+          <p style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-medium mb-3">Seu nome</p>
+        <Field label="Nome de usuário">
+          <input style={inputStyle} className="w-full rounded-lg px-3 py-2.5 text-sm outline-none" value={nome} onChange={(e) => setNome(e.target.value)} />
+        </Field>
+        {errNome && <p style={{ color: T.red }} className="text-xs mb-2">{errNome}</p>}
+        {msgNome && <p style={{ color: T.green }} className="text-xs mb-2">{msgNome}</p>}
+        <div className="mb-6">
+          <SubmitButton valid={nomeValido} busy={busyNome} label="Salvar nome" busyLabel="Salvando…" missing="nome" onClick={salvarNome} />
+        </div>
+        </div>
+
         <div style={{ borderTop: `1px solid ${T.line}` }} className="pt-5">
             <p style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-medium mb-3">Trocar senha</p>
             <Field label="Nova senha">
@@ -3055,7 +4608,7 @@ function AccountModal({ user, nomeUsuario, online, backupBusy, ultimoBackup, onB
                   onChange={(e) => setNovaSenha(e.target.value)}
                   placeholder="mínimo 6 caracteres"
                 />
-                <button type="button" onClick={() => setShowSenha((s) => !s)} className="absolute right-3 top-1/2 -translate-y-1/2" style={{ color: T.muted }}>
+                <button type="button" onClick={() => setShowSenha((s) => !s)} aria-label="Mostrar ou esconder a senha" className="absolute right-1 top-1/2 -translate-y-1/2 p-2.5" style={{ color: T.muted }}>
                   {showSenha ? <EyeOff size={16} /> : <Eye size={16} />}
                 </button>
               </div>
@@ -3067,6 +4620,38 @@ function AccountModal({ user, nomeUsuario, online, backupBusy, ultimoBackup, onB
             {msgSenha && <p style={{ color: T.green }} className="text-xs mb-2">{msgSenha}</p>}
             <SubmitButton valid={senhaValida} busy={busySenha} label="Salvar nova senha" busyLabel="Salvando…" missing={senhaFaltando.join(", ")} onClick={salvarSenha} />
           </div>
+
+        <div style={{ borderTop: `1px solid ${T.line}` }} className="pt-4 mt-6 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+          <button onClick={() => setLegal("termos")} style={{ color: T.goldSoft }} className="underline py-2">Termos de Uso</button>
+          <button onClick={() => setLegal("politica")} style={{ color: T.goldSoft }} className="underline py-2">Política de Privacidade</button>
+          {EMAIL_CONTATO && <a href={`mailto:${EMAIL_CONTATO}`} style={{ color: T.goldSoft }} className="underline py-2">Falar com o suporte</a>}
+        </div>
+        {legal === "termos" && <TermsModal onClose={() => setLegal(null)} />}
+        {legal === "politica" && <TermsModal titulo="Política de Privacidade" texto={POLITICA_TEXTO} onClose={() => setLegal(null)} />}
+
+        <div style={{ borderTop: `1px solid ${T.line}` }} className="pt-5 mt-2">
+          <p style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-medium mb-1">Excluir minha conta</p>
+          <p style={{ color: T.muted }} className="text-xs mb-3">
+            Apaga para sempre a sua conta e todos os seus clientes, empréstimos e pagamentos. Não dá para desfazer.
+            {planoInfo?.podeCancelar ? " Sua assinatura será cancelada na hora, sem reembolso. Para pedir reembolso (até 7 dias depois de pagar), cancele a assinatura primeiro." : ""}
+          </p>
+          {!abrirExcluir ? (
+            <button onClick={() => setAbrirExcluir(true)} style={{ color: T.red, border: `1px solid ${T.red}` }} className="rounded-full px-4 py-2.5 text-xs font-medium">Quero excluir minha conta</button>
+          ) : (
+            <div style={{ background: T.redTint }} className="rounded-xl p-3">
+              <p style={{ color: T.textPaper }} className="text-xs mb-2">Antes, guarde uma cópia dos seus dados:</p>
+              <button onClick={onBaixarBackup} disabled={!online || backupBusy} style={{ background: T.green, color: T.onColor }} className="rounded-full px-4 py-2.5 text-xs font-medium disabled:opacity-50 mb-3">{backupBusy ? "Aguarde…" : "Baixar backup agora"}</button>
+              <Field label="Digite EXCLUIR para confirmar">
+                <input style={inputStyle} className="w-full rounded-lg px-3 py-2.5 text-sm outline-none" value={textoExcluir} onChange={(e) => setTextoExcluir(e.target.value)} placeholder="EXCLUIR" autoComplete="off" />
+              </Field>
+              {erroExcluir && <p style={{ color: T.red }} className="text-xs mb-2">{erroExcluir}</p>}
+              <div className="flex flex-wrap items-center gap-3">
+                <button onClick={excluirTudo} disabled={busyExcluir || !online || textoExcluir.trim().toUpperCase() !== "EXCLUIR"} style={{ background: T.red, color: T.onColor }} className="rounded-full px-4 py-2.5 text-xs font-medium disabled:opacity-40">{busyExcluir ? "Excluindo…" : "Excluir minha conta e meus dados"}</button>
+                <button onClick={() => { setAbrirExcluir(false); setTextoExcluir(""); setErroExcluir(""); }} disabled={busyExcluir} style={{ color: T.muted }} className="text-xs underline py-2.5">Desistir</button>
+              </div>
+            </div>
+          )}
+        </div>
 
       </div>
     </div>
@@ -3117,7 +4702,7 @@ function NovaSenhaScreen({ onDone }) {
             <Field label="Nova senha">
               <div className="relative">
                 <input style={inputStyle} type={showSenha ? "text" : "password"} className="w-full rounded-lg px-3 py-2.5 pr-10 text-sm outline-none" value={senha} onChange={(e) => setSenha(e.target.value)} placeholder="mínimo 6 caracteres" />
-                <button type="button" onClick={() => setShowSenha((s) => !s)} className="absolute right-3 top-1/2 -translate-y-1/2" style={{ color: T.muted }}>
+                <button type="button" onClick={() => setShowSenha((s) => !s)} aria-label="Mostrar ou esconder a senha" className="absolute right-1 top-1/2 -translate-y-1/2 p-2.5" style={{ color: T.muted }}>
                   {showSenha ? <EyeOff size={16} /> : <Eye size={16} />}
                 </button>
               </div>
@@ -3141,6 +4726,10 @@ function traduzErro(msg) {
   if (m.includes("password should be at least")) return "A senha precisa ter pelo menos 6 caracteres.";
   if (m.includes("email not confirmed")) return "Confirme seu email antes de entrar (verifique a caixa de entrada).";
   if (m.includes("same password")) return "A nova senha precisa ser diferente da atual.";
+  if (m.includes("signups not allowed") || m.includes("signup is disabled")) return "O cadastro de contas novas está desativado no momento. Fale com o suporte do AGIOPAY.";
+  if (m.includes("rate limit") || m.includes("too many requests") || m.includes("security purposes")) return "Muitas tentativas seguidas. Aguarde alguns minutos e tente de novo.";
+  if (m.includes("unable to validate email") || (m.includes("email address") && m.includes("invalid"))) return "Esse email não parece válido. Confira e tente de novo.";
+  if (m.includes("weak password") || m.includes("password is known to be weak") || m.includes("pwned")) return "Essa senha é fraca ou já apareceu em vazamentos. Escolha outra.";
   return msg || "Algo deu errado. Tente de novo.";
 }
 
@@ -3202,7 +4791,7 @@ function Dashboard({ totals, count, atrasadosList, evolucao, onVerClientes, onAd
               : `${totals.atrasados} cliente${totals.atrasados > 1 ? "s" : ""} atrasado${totals.atrasados > 1 ? "s" : ""}`}
           </span>
         </div>
-        <button onClick={onVerClientes} className="text-xs underline opacity-90">ver todos</button>
+        <button onClick={onVerClientes} className="text-xs underline opacity-90 py-2.5 pl-2">ver todos</button>
       </div>
 
       {atrasadosList.length > 0 && (
@@ -3444,6 +5033,50 @@ function IntegerField({ value, onChange, placeholder, className = "" }) {
   );
 }
 
+// CPF: guarda só os 11 dígitos no banco; mostra 000.000.000-00 na tela
+const cpfDigits = (v) => (v || "").replace(/\D/g, "").slice(0, 11);
+function formatCpf(v) {
+  const d = cpfDigits(v);
+  let out = d.slice(0, 3);
+  if (d.length > 3) out += "." + d.slice(3, 6);
+  if (d.length > 6) out += "." + d.slice(6, 9);
+  if (d.length > 9) out += "-" + d.slice(9, 11);
+  return out;
+}
+// campo opcional: vazio é válido; preenchido precisa ter dígitos verificadores corretos
+function cpfValido(v) {
+  const d = cpfDigits(v);
+  if (d.length === 0) return true;
+  if (d.length !== 11 || /^(\d)\1{10}$/.test(d)) return false;
+  const dv = (n) => {
+    let soma = 0;
+    for (let i = 0; i < n; i++) soma += parseInt(d[i], 10) * (n + 1 - i);
+    const r = (soma * 10) % 11;
+    return r === 10 ? 0 : r;
+  };
+  return dv(9) === parseInt(d[9], 10) && dv(10) === parseInt(d[10], 10);
+}
+
+function CpfField({ value, onChange }) {
+  const invalido = cpfDigits(value).length > 0 && !cpfValido(value);
+  return (
+    <>
+      <input
+        style={inputStyle}
+        type="text"
+        inputMode="numeric"
+        placeholder="000.000.000-00"
+        className="w-full rounded-lg px-3 py-2.5 text-sm outline-none"
+        value={value}
+        onChange={(e) => onChange(formatCpf(e.target.value))}
+      />
+      {invalido && cpfDigits(value).length === 11 && (
+        <p style={{ color: T.red }} className="text-xs mt-1">CPF inválido — confira os números.</p>
+      )}
+    </>
+  );
+}
+
 // telefone celular brasileiro: DDD (2 dígitos) + 9 + 8 dígitos = 11 no total,
 // formata sozinho enquanto digita e não deixa passar de 11 números
 function PhoneField({ value, onChange, className = "" }) {
@@ -3532,10 +5165,10 @@ function PresetChips({ presets, onPick, onSave, onRemove, podeSalvar }) {
             style={{ background: T.paperSoft, border: `1px solid ${T.line}` }}
             className="flex items-center gap-1 rounded-full pl-3 pr-1.5 py-1"
           >
-            <button onClick={() => onPick(p)} style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-xs">
+            <button onClick={() => onPick(p)} style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-xs py-2">
               {p.taxaJuros}% / {p.prazoDias}d
             </button>
-            <button onClick={() => onRemove(i)} style={{ color: T.muted }} title="Remover modelo">
+            <button onClick={() => onRemove(i)} style={{ color: T.muted }} title="Remover modelo" aria-label="Remover modelo" className="p-2 -m-2">
               <X size={11} />
             </button>
           </div>
@@ -3545,7 +5178,7 @@ function PresetChips({ presets, onPick, onSave, onRemove, podeSalvar }) {
             onClick={onSave}
             disabled={!podeSalvar}
             style={{ background: "transparent", border: `1px dashed ${T.line}`, color: T.goldSoft }}
-            className="flex items-center gap-1 rounded-full px-3 py-1 text-xs disabled:opacity-40"
+            className="flex items-center gap-1 rounded-full px-3.5 py-2.5 text-xs disabled:opacity-40"
           >
             <Plus size={11} /> salvar atual
           </button>
@@ -3556,18 +5189,18 @@ function PresetChips({ presets, onPick, onSave, onRemove, podeSalvar }) {
 }
 
 // escolha dos dias da semana em que a cobrança corre
-function DiasCobrancaPicker({ dias, onChange }) {
+function DiasCobrancaPicker({ dias, onChange, titulo = "Dias de cobrança" }) {
   const atalhos = [["Seg–Sex", [1, 2, 3, 4, 5]], ["Seg–Sáb", [1, 2, 3, 4, 5, 6]], ["Todos", [0, 1, 2, 3, 4, 5, 6]]];
   const chave = [...dias].sort().join(",");
   const toggle = (d) => onChange(dias.includes(d) ? dias.filter((x) => x !== d) : [...dias, d].sort());
   return (
     <div className="mb-3.5">
-      <span style={{ color: T.muted, fontFamily: "'Inter', system-ui, sans-serif" }} className="text-xs uppercase tracking-wide block mb-1.5">Dias de cobrança</span>
+      <span style={{ color: T.muted, fontFamily: "'Inter', system-ui, sans-serif" }} className="text-xs uppercase tracking-wide block mb-1.5">{titulo}</span>
       <div className="flex flex-wrap gap-1.5 mb-1.5">
         {atalhos.map(([label, ds]) => {
           const ativo = ds.join(",") === chave;
           return (
-            <button key={label} type="button" onClick={() => onChange(ds)} style={{ background: ativo ? T.goldTint : T.paperSoft, color: ativo ? T.goldSoft : T.textPaper, border: `1px solid ${ativo ? T.gold : T.line}` }} className="rounded-full px-3 py-1 text-xs">
+            <button key={label} type="button" onClick={() => onChange(ds)} style={{ background: ativo ? T.goldTint : T.paperSoft, color: ativo ? T.goldSoft : T.textPaper, border: `1px solid ${ativo ? T.gold : T.line}` }} className="rounded-full px-3.5 py-2 text-xs">
               {label}
             </button>
           );
@@ -3577,7 +5210,7 @@ function DiasCobrancaPicker({ dias, onChange }) {
         {DIAS_SEMANA.map((nome, d) => {
           const ativo = dias.includes(d);
           return (
-            <button key={d} type="button" onClick={() => toggle(d)} style={{ background: ativo ? T.gold : T.paperSoft, color: ativo ? T.onColor : T.muted, border: `1px solid ${ativo ? T.gold : T.line}` }} className="rounded-lg py-1.5 text-xs font-medium">
+            <button key={d} type="button" onClick={() => toggle(d)} style={{ background: ativo ? T.gold : T.paperSoft, color: ativo ? T.onColor : T.muted, border: `1px solid ${ativo ? T.gold : T.line}` }} className="rounded-lg py-2.5 text-xs font-medium">
               {nome}
             </button>
           );
@@ -3645,20 +5278,105 @@ function DatasParcelasEditor({ form, setForm, geradas, puladas }) {
 function LoanFields({ form, setForm, editando, presets = [], onSavePreset, onRemovePreset }) {
   const set = (campo) => (v) => setForm((f) => ({ ...f, [campo]: v }));
   const parcelado = form.tipo === "parcelado";
+  const diario = form.tipo === "diario";
+  const mensal = form.tipo === "mensal";
+  const pagdiario = form.tipo === "pagdiario";
+  const [mostrarTabela, setMostrarTabela] = useState(false);
+  const prevPagDiario = useMemo(() => {
+    if (!pagdiario) return null;
+    const valor = parseFloat(form.valor);
+    const juros = form.taxaJuros === "" ? 0 : parseFloat(form.taxaJuros);
+    const n = parseInt(form.qtdParcelas || "0", 10);
+    if (!(valor > 0)) return null;
+    if (!(n > 0 && n <= 400)) return { dica: "Informe em quantas vezes (dias) para ver o resumo." };
+    if (!(juros >= 0)) return { dica: "Informe o juro total (%)." };
+    if (!form.diasCobranca?.length) return { dica: "Marque pelo menos um dia de cobrança." };
+    const datas = datasJurosDiario(form.dataEmprestimo, form.diasCobranca, form.pularFeriados, n);
+    if (datas.length !== n) return { dica: "Confira a data e os dias de cobrança." };
+    const { total, parcela, ultima } = parcelaDiaria(valor, juros, n);
+    const fim = datas[datas.length - 1];
+    const quais = `${rotuloDias(form.diasCobranca)}${form.pularFeriados ? ", sem feriados" : ""}`;
+    return {
+      linhas: [
+        { label: `Parcela por dia (${n}×)`, value: fmt(parcela), bold: true },
+        { label: `Dias de cobrança (${quais})`, value: `${n} dia${n > 1 ? "s" : ""}` },
+        { label: `Juro total (${juros}%)`, value: fmt(total - valor), color: T.greenSoft },
+        { label: "Total a receber", value: fmt(total), bold: true },
+        { label: "Último dia", value: `${fmtData(fim)}${ultima !== parcela ? ` · ${fmt(ultima)}` : ""}` },
+      ],
+      frase: `Empréstimo de ${fmt(valor)} em ${n}× de ${fmt(parcela)} por dia (${quais}), de ${fmtData(datas[0])} a ${fmtData(fim)}. Total a pagar: ${fmt(total)} (${fmt(total - valor)} de juros). Se pagar menos num dia, o que faltou soma na cobrança do dia seguinte.`,
+    };
+  }, [pagdiario, form.valor, form.taxaJuros, form.qtdParcelas, form.diasCobranca, form.dataEmprestimo, form.pularFeriados]);
+  const prevMensal = useMemo(() => {
+    if (!mensal || editando) return null;
+    const n = parseInt(form.qtdParcelas || "0", 10);
+    const valor = parseFloat(form.valor);
+    const taxa = parseFloat(form.taxaJuros) || 0;
+    if (!(valor > 0)) return null;
+    if (!(n > 0 && n <= 120)) return { dica: "Informe a quantidade de parcelas (1 a 120) para ver o resumo." };
+    if (!form.dataEmprestimo) return { dica: "Informe a data do empréstimo." };
+    const primeira = form.primeiraParcela || addMeses(form.dataEmprestimo, 1);
+    const c = calcularParcelasMensais({ valor, taxaMensal: taxa, n, primeira });
+    const ult = c.valores[n - 1];
+    return {
+      linhas: [
+        { label: `Juros do mês (${taxa}% × ${n})`, value: fmt(c.jurosMes) },
+        { label: `Parcela (${n}×)`, value: fmt(c.cada), bold: true },
+        { label: "Total a receber", value: fmt(c.total), bold: true },
+        { label: "Primeira e última parcela", value: `${fmtData(c.datas[0])} · ${fmtData(c.datas[n - 1])}` },
+      ],
+      frase: `Empréstimo de ${fmt(valor)} em ${n}× de ${fmt(c.cada)}${ult === c.cada ? "" : ` (a última de ${fmt(ult)})`}, de ${fmtData(c.datas[0])} a ${fmtData(c.datas[n - 1])}. Total a pagar: ${fmt(c.total)} (${fmt(c.total - valor)} de juros).`,
+    };
+  }, [mensal, editando, form.qtdParcelas, form.valor, form.taxaJuros, form.dataEmprestimo, form.primeiraParcela]);
+  const prevDiario = useMemo(() => {
+    if (!diario) return null;
+    const taxaDia = parseFloat(form.taxaDia);
+    const n = parseInt(form.qtdParcelas || "0", 10);
+    const valor = parseFloat(form.valor);
+    if (!(valor > 0)) return null;
+    if (!(taxaDia > 0)) return { dica: "Informe o juro por dia (%) para ver o resumo." };
+    if (!(n > 0 && n <= 400)) return { dica: "Informe por quantos dias o juro vai somar (1 a 400)." };
+    if (!form.diasCobranca?.length) return { dica: "Marque pelo menos um dia que conta juro." };
+    const datas = datasJurosDiario(form.dataEmprestimo, form.diasCobranca, form.pularFeriados, n);
+    if (datas.length !== n) return { dica: "Confira a data e os dias que contam juro." };
+    const totalPct = jurosTotalDiario(taxaDia, n);
+    const jurosTotal = Math.round(valor * totalPct) / 100;
+    const jurosDia = Math.round(valor * taxaDia) / 100;
+    const ultima = datas[datas.length - 1];
+    const quais = `${rotuloDias(form.diasCobranca)}${form.pularFeriados ? ", sem feriados" : ""}`;
+    return {
+      linhas: [
+        { label: `Juro por dia (${taxaDia}%)`, value: fmt(jurosDia) },
+        { label: `Dias que contam juro (${quais})`, value: `${n} dia${n > 1 ? "s" : ""}` },
+        { label: `Juro total (${totalPct}%)`, value: fmt(jurosTotal), color: T.greenSoft },
+        { label: "Total a receber no fim", value: fmt(valor + jurosTotal), bold: true },
+        { label: "Juro completo em", value: fmtData(ultima) },
+      ],
+      frase: `Empréstimo de ${fmt(valor)}. O juro é de ${taxaDia}% ao dia (${fmt(jurosDia)}), contando só ${quais}, por ${n} dias, até ${fmtData(ultima)}. Juro total: ${fmt(jurosTotal)}. Total no fim: ${fmt(valor + jurosTotal)}. Se pagar antes, paga só o juro dos dias que passaram. Pode pagar quando e quanto puder.`,
+    };
+  }, [diario, form.taxaDia, form.qtdParcelas, form.valor, form.dataEmprestimo, form.diasCobranca, form.pularFeriados]);
+
   const { datas, geradas, puladas } = useMemo(() => (parcelado && !editando ? datasDoForm(form) : { datas: [], geradas: [], puladas: [] }), [form, parcelado, editando]);
 
   const previewUnico = useMemo(() => {
-    if (parcelado) return null;
+    if (parcelado || diario || mensal || pagdiario) return null;
     const valor = parseFloat(form.valor);
-    const taxa = parseFloat(form.taxaJuros);
-    if (!valor || !taxa || !form.dataEmprestimo) return null;
+    const taxa = parseFloat(form.taxaJuros) || 0;
+    if (!(valor > 0) || !form.dataEmprestimo) return null;
     const prazoDias = parseInt(form.prazoDias || "30", 10) || 30;
     // mesma contagem do calcularEmprestimo: dias inteiros de calendário
     const diasDecorridos = Math.max(0, diasEntreISO(form.dataEmprestimo, hojeISO()));
     const periodos = Math.max(1, Math.ceil(diasDecorridos / prazoDias));
     const juros = valor * (taxa / 100) * periodos;
-    return { periodos, prazoDias, juros, total: valor + juros };
-  }, [parcelado, form.valor, form.taxaJuros, form.dataEmprestimo, form.prazoDias]);
+    const jurosPeriodo = valor * (taxa / 100);
+    return {
+      linhas: [
+        { label: `Juros (${periodos} período${periodos > 1 ? "s" : ""} de ${prazoDias}d)`, value: fmt(juros), color: T.greenSoft },
+        { label: "Total devido hoje", value: fmt(valor + juros), bold: true },
+      ],
+      frase: `Empréstimo de ${fmt(valor)} com juros de ${taxa}% a cada ${prazoDias} dias. Até ${fmtData(addDias(form.dataEmprestimo, prazoDias))} deve ${fmt(valor + jurosPeriodo)}; passando disso, soma mais ${fmt(jurosPeriodo)} a cada ${prazoDias} dias. Pode pagar quando e quanto puder.`,
+    };
+  }, [parcelado, diario, mensal, pagdiario, form.valor, form.taxaJuros, form.dataEmprestimo, form.prazoDias]);
 
   const valor = parseFloat(form.valor) || 0;
   const valorParcela = parseFloat(form.valorParcela) || 0;
@@ -3667,16 +5385,126 @@ function LoanFields({ form, setForm, editando, presets = [], onSavePreset, onRem
   return (
     <>
       {!editando && (
-        <div className="flex gap-1 mb-4 p-1 rounded-full" style={{ background: T.paperSoft, border: `1px solid ${T.line}` }}>
-          {[["parcelado", "Parcelado (diário)"], ["unico", "Pagamento único"]].map(([k, label]) => (
-            <button key={k} type="button" onClick={() => set("tipo")(k)} style={{ background: form.tipo === k ? T.paper : "transparent", color: form.tipo === k ? T.goldSoft : T.muted, boxShadow: form.tipo === k ? T.shadow : "none" }} className="flex-1 rounded-full py-1.5 text-xs font-medium">
+        <div className="grid grid-cols-2 gap-1 mb-4 p-1 rounded-2xl" style={{ background: T.paperSoft, border: `1px solid ${T.line}` }}>
+          {[["pagdiario", "Pagamento diário"], ["diario", "Juros diário"], ["mensal", "Parcelado mensal"], ["unico", "Pagamento único"]].map(([k, label]) => (
+            <button key={k} type="button" onClick={() => set("tipo")(k)} style={{ background: form.tipo === k ? T.paper : "transparent", color: form.tipo === k ? T.goldSoft : T.muted, boxShadow: form.tipo === k ? T.shadow : "none" }} className="rounded-full py-2.5 text-xs font-medium">
               {label}
             </button>
           ))}
         </div>
       )}
 
-      {parcelado ? (
+      {pagdiario ? (
+        <>
+          <div className="grid grid-cols-2 gap-x-3">
+            <Field label="Valor emprestado">
+              <DecimalField value={form.valor} onChange={set("valor")} placeholder="0,00" />
+            </Field>
+            <Field label="Data do empréstimo">
+              <DateField value={form.dataEmprestimo} onChange={set("dataEmprestimo")} />
+            </Field>
+          </div>
+
+          <div className="grid grid-cols-2 gap-x-3">
+            <Field label="Quantas vezes (dias)">
+              <IntegerField value={form.qtdParcelas} onChange={set("qtdParcelas")} placeholder="20" />
+            </Field>
+            <Field label="Juros total %">
+              <DecimalField value={form.taxaJuros} onChange={set("taxaJuros")} placeholder="20" />
+            </Field>
+          </div>
+
+          <DiasCobrancaPicker dias={form.diasCobranca} onChange={set("diasCobranca")} />
+
+          <label className="flex items-center gap-2 mb-3.5 text-sm cursor-pointer" style={{ color: T.textPaper }}>
+            <input type="checkbox" checked={form.pularFeriados} onChange={(e) => set("pularFeriados")(e.target.checked)} className="w-4 h-4 accent-[#3E6B4C]" />
+            Pular feriados nacionais
+          </label>
+
+          <p style={{ color: T.muted }} className="text-xs mb-3">
+            O juro é fixo no total e a parcela por dia é sempre a mesma (valor + juro ÷ vezes). O que o cliente deixar de pagar num dia soma automaticamente na cobrança do dia seguinte.
+          </p>
+
+          <ResumoAoVivo r={prevPagDiario} />
+
+          <button type="button" onClick={() => setMostrarTabela(true)} style={{ color: T.green }} className="text-xs font-medium mb-2 py-2.5">
+            Ver tabela de valores
+          </button>
+          {mostrarTabela && <TabelaCobranca vezesInicial={form.qtdParcelas} jurosInicial={form.taxaJuros} onClose={() => setMostrarTabela(false)} />}
+        </>
+      ) : mensal ? (
+        <>
+          <div className="grid grid-cols-2 gap-x-3">
+            <Field label="Valor emprestado">
+              <DecimalField value={form.valor} onChange={set("valor")} placeholder="0,00" />
+            </Field>
+            <Field label="Data do empréstimo">
+              <DateField value={form.dataEmprestimo} onChange={set("dataEmprestimo")} />
+            </Field>
+          </div>
+
+          {editando ? (
+            <p style={{ color: T.muted }} className="text-xs mb-4">
+              As parcelas já foram geradas. Pra mudar a data ou o valor de uma parcela, use o lápis ao lado dela.
+            </p>
+          ) : (
+            <>
+              <div className="grid grid-cols-2 gap-x-3">
+                <Field label="Juros % ao mês">
+                  <DecimalField value={form.taxaJuros} onChange={set("taxaJuros")} placeholder="10" />
+                </Field>
+                <Field label="Qtd. de parcelas">
+                  <IntegerField value={form.qtdParcelas} onChange={set("qtdParcelas")} placeholder="6" />
+                </Field>
+              </div>
+              <div className="grid grid-cols-2 gap-x-3">
+                <Field label="Primeira parcela">
+                  <DateField value={form.primeiraParcela || addMeses(form.dataEmprestimo || hojeISO(), 1)} onChange={set("primeiraParcela")} />
+                </Field>
+              </div>
+
+              <p style={{ color: T.muted }} className="text-xs mb-3">
+                O juro é simples: % ao mês × número de meses, sobre o valor emprestado, dividido em parcelas iguais. As parcelas caem no mesmo dia de cada mês e você pode mudar valor e data de cada uma depois.
+              </p>
+
+              <ResumoAoVivo r={prevMensal} />
+            </>
+          )}
+        </>
+      ) : diario ? (
+        <>
+          <div className="grid grid-cols-2 gap-x-3">
+            <Field label="Valor emprestado">
+              <DecimalField value={form.valor} onChange={set("valor")} placeholder="0,00" />
+            </Field>
+            <Field label="Data do empréstimo">
+              <DateField value={form.dataEmprestimo} onChange={set("dataEmprestimo")} />
+            </Field>
+          </div>
+
+          <div className="grid grid-cols-2 gap-x-3">
+            <Field label="Juros % ao dia">
+              <DecimalField value={form.taxaDia} onChange={set("taxaDia")} placeholder="1" />
+            </Field>
+            <Field label="Por quantos dias">
+              <IntegerField value={form.qtdParcelas} onChange={set("qtdParcelas")} placeholder="30" />
+            </Field>
+          </div>
+
+          <DiasCobrancaPicker titulo="Dias que contam juro" dias={form.diasCobranca} onChange={set("diasCobranca")} />
+
+          <label className="flex items-center gap-2 mb-3.5 text-sm cursor-pointer" style={{ color: T.textPaper }}>
+            <input type="checkbox" checked={form.pularFeriados} onChange={(e) => set("pularFeriados")(e.target.checked)} className="w-4 h-4 accent-[#3E6B4C]" />
+            Pular feriados nacionais
+          </label>
+
+          <p style={{ color: T.muted }} className="text-xs mb-3">
+            O juro soma a % ao dia sobre o valor emprestado, só nos dias marcados abaixo (ex.: tire sábado e domingo), pelo número de dias que você escolher. Depois disso o juro para. O cliente paga quando e quanto puder, e quem paga antes deve só o juro dos dias que passaram.
+          </p>
+
+          <ResumoAoVivo r={prevDiario} />
+        </>
+      ) : parcelado ? (
         <>
           <div className="grid grid-cols-2 gap-x-3">
             <Field label="Valor emprestado">
@@ -3754,12 +5582,7 @@ function LoanFields({ form, setForm, editando, presets = [], onSavePreset, onRem
             podeSalvar={parseFloat(form.taxaJuros) >= 0 && parseInt(form.prazoDias || "0", 10) > 0}
           />
 
-          {previewUnico && (
-            <div style={{ background: T.paperSoft, border: `1px solid ${T.line}` }} className="rounded-xl p-3 mb-4 space-y-1.5">
-              <Row label={`Juros (${previewUnico.periodos} período${previewUnico.periodos > 1 ? "s" : ""} de ${previewUnico.prazoDias}d)`} value={fmt(previewUnico.juros)} color={T.greenSoft} />
-              <Row label="Total devido hoje" value={fmt(previewUnico.total)} bold />
-            </div>
-          )}
+          <ResumoAoVivo r={previewUnico} />
         </>
       )}
 
@@ -3776,6 +5599,7 @@ function ClientLoanForm({ title, initial, onClose, onSave, presets = [], onSaveP
 
   const faltando = [];
   if (!form.nome.trim()) faltando.push("nome");
+  if (!cpfValido(form.cpf)) faltando.push("CPF válido");
   faltando.push(...validarEmprestimo(form, false));
   const valid = faltando.length === 0;
 
@@ -3787,7 +5611,7 @@ function ClientLoanForm({ title, initial, onClose, onSave, presets = [], onSaveP
       <div style={CARD} className="relative w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl p-5 sm:p-6 max-h-[90dvh] overflow-y-auto">
         <div className="flex items-center justify-between mb-5">
           <h2 style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-xl font-semibold">{title}</h2>
-          <button onClick={onClose}><X size={20} style={{ color: T.muted }} /></button>
+          <button onClick={onClose} aria-label="Fechar" className="p-2 -m-2"><X size={20} style={{ color: T.muted }} /></button>
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-3">
@@ -3796,6 +5620,14 @@ function ClientLoanForm({ title, initial, onClose, onSave, presets = [], onSaveP
           </Field>
           <Field label="Telefone (opcional)">
             <PhoneField value={form.telefone} onChange={(v) => setForm({ ...form, telefone: v })} />
+          </Field>
+        </div>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-3">
+          <Field label="CPF (opcional)">
+            <CpfField value={form.cpf} onChange={(v) => setForm({ ...form, cpf: v })} />
+          </Field>
+          <Field label="Endereço (opcional)">
+            <input style={inputStyle} className="w-full rounded-lg px-3 py-2.5 text-sm outline-none" value={form.endereco} onChange={(e) => setForm({ ...form, endereco: e.target.value })} placeholder="Rua, número, bairro, cidade" />
           </Field>
         </div>
 
@@ -3827,7 +5659,7 @@ function LoanForm({ title, initial, editando = false, onClose, onSave, presets =
       <div style={CARD} className="relative w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl p-5 sm:p-6 max-h-[90dvh] overflow-y-auto">
         <div className="flex items-center justify-between mb-5">
           <h2 style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-xl font-semibold">{title}</h2>
-          <button onClick={onClose}><X size={20} style={{ color: T.muted }} /></button>
+          <button onClick={onClose} aria-label="Fechar" className="p-2 -m-2"><X size={20} style={{ color: T.muted }} /></button>
         </div>
 
         <LoanFields form={form} setForm={setForm} editando={editando} presets={presets} onSavePreset={onSavePreset} onRemovePreset={onRemovePreset} />
@@ -3841,7 +5673,7 @@ function LoanForm({ title, initial, editando = false, onClose, onSave, presets =
 function EditClientForm({ initial, onClose, onSave }) {
   const [form, setForm] = useState(initial);
   const [saving, setSaving] = useState(false);
-  const valid = form.nome.trim().length > 0;
+  const valid = form.nome.trim().length > 0 && cpfValido(form.cpf);
   const handleSave = async () => { setSaving(true); await onSave(form); setSaving(false); };
 
   return (
@@ -3850,7 +5682,7 @@ function EditClientForm({ initial, onClose, onSave }) {
       <div style={CARD} className="relative w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl p-5 sm:p-6 max-h-[90dvh] overflow-y-auto">
         <div className="flex items-center justify-between mb-5">
           <h2 style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-xl font-semibold">Editar cliente</h2>
-          <button onClick={onClose}><X size={20} style={{ color: T.muted }} /></button>
+          <button onClick={onClose} aria-label="Fechar" className="p-2 -m-2"><X size={20} style={{ color: T.muted }} /></button>
         </div>
         <Field label="Nome">
           <input style={inputStyle} className="w-full rounded-lg px-3 py-2.5 text-sm outline-none" value={form.nome} onChange={(e) => setForm({ ...form, nome: e.target.value })} />
@@ -3858,11 +5690,55 @@ function EditClientForm({ initial, onClose, onSave }) {
         <Field label="Telefone (opcional)">
           <PhoneField value={form.telefone} onChange={(v) => setForm({ ...form, telefone: v })} />
         </Field>
+        <Field label="CPF (opcional)">
+          <CpfField value={form.cpf} onChange={(v) => setForm({ ...form, cpf: v })} />
+        </Field>
+        <Field label="Endereço (opcional)">
+          <input style={inputStyle} className="w-full rounded-lg px-3 py-2.5 text-sm outline-none" value={form.endereco} onChange={(e) => setForm({ ...form, endereco: e.target.value })} placeholder="Rua, número, bairro, cidade" />
+        </Field>
         <Field label="Observações (opcional)">
           <textarea style={inputStyle} rows={3} className="w-full rounded-lg px-3 py-2.5 text-sm outline-none resize-none" value={form.observacoes || ""} onChange={(e) => setForm({ ...form, observacoes: e.target.value })} />
         </Field>
         <SubmitButton valid={valid} busy={saving} label="Salvar" busyLabel="Salvando…" missing="nome" onClick={handleSave} className="mt-2" />
       </div>
+    </div>
+  );
+}
+
+// resumo que muda enquanto o cobrador digita, logo abaixo dos campos (não fica
+// fixo na tela pra não cobrir o que está sendo digitado), com uma frase pronta
+// pra explicar ao devedor
+function ResumoAoVivo({ r }) {
+  const [copiado, setCopiado] = useState(false);
+  if (!r) return null;
+  const copiar = async () => {
+    try {
+      await navigator.clipboard.writeText(r.frase);
+      setCopiado(true);
+      setTimeout(() => setCopiado(false), 2000);
+    } catch {
+      // sem permissão pra copiar: a frase continua na tela pra copiar na mão
+    }
+  };
+  return (
+    <div style={{ background: T.paperSoft, border: `1px solid ${T.line}`, boxShadow: T.shadow }} className="rounded-xl p-3 mb-4 space-y-1.5">
+      <p style={{ color: T.muted }} className="text-[11px] uppercase tracking-wide">Resumo ao vivo</p>
+      {r.dica ? (
+        <p style={{ color: T.muted }} className="text-xs">{r.dica}</p>
+      ) : (
+        <>
+          {r.linhas.map((l) => (
+            <Row key={l.label} label={l.label} value={l.value} bold={l.bold} color={l.color} />
+          ))}
+          <div style={{ borderTop: `1px solid ${T.line}` }} className="pt-2 mt-1">
+            <p style={{ color: T.muted }} className="text-[11px] uppercase tracking-wide mb-1">O que falar pro devedor</p>
+            <p style={{ color: T.textPaper }} className="text-xs leading-relaxed">{r.frase}</p>
+            <button type="button" onClick={copiar} style={{ color: T.green }} className="text-xs font-medium mt-1 py-2">
+              {copiado ? "Copiado ✓" : "Copiar texto"}
+            </button>
+          </div>
+        </>
+      )}
     </div>
   );
 }
@@ -3890,6 +5766,8 @@ function ReportClientBlock({ client }) {
         </span>
       </div>
       {client.telefone && <p style={{ fontSize: 11, color: "#5c5540", margin: "0 0 4px" }}>{client.telefone}</p>}
+      {client.cpf && <p style={{ fontSize: 11, color: "#5c5540", margin: "0 0 4px" }}>CPF {client.cpf}</p>}
+      {client.endereco && <p style={{ fontSize: 11, color: "#5c5540", margin: "0 0 4px" }}>{client.endereco}</p>}
       {client.observacoes && (
         <div style={{ background: "#F1EAD6", borderRadius: 6, padding: "6px 10px", margin: "6px 0 10px" }}>
           <p style={{ fontSize: 10, fontWeight: 600, color: "#5c5540", margin: "0 0 2px", textTransform: "uppercase" }}>Observações</p>
@@ -3908,7 +5786,11 @@ function ReportClientBlock({ client }) {
               <tbody>
                 <ReportRow label="Valor emprestado" value={fmt(l.valor)} />
                 {l.calc.parcelado ? (
-                  <ReportRow label={`Parcelas (${rotuloDias(l.diasCobranca)})`} value={`${l.calc.pagas}/${l.calc.parcelas.length} pagas${l.calc.atrasadas.length ? ` · ${l.calc.atrasadas.length} atrasada${l.calc.atrasadas.length > 1 ? "s" : ""}` : ""}`} />
+                  <ReportRow label={l.parcelasMensais ? `Parcelas mensais (${l.taxaJuros}% ao mês)` : `Parcelas (${rotuloDias(l.diasCobranca)})`} value={`${l.calc.pagas}/${l.calc.parcelas.length} pagas${l.calc.atrasadas.length ? ` · ${l.calc.atrasadas.length} atrasada${l.calc.atrasadas.length > 1 ? "s" : ""}` : ""}`} />
+                ) : l.calc.pagamentoDiario ? (
+                  <ReportRow label={`Pagamento diário (${fmt(l.calc.valorDiario)}/dia, juro fixo ${l.taxaJuros}%, ${rotuloDias(l.diasCobranca)})`} value={`dia ${Math.min(l.calc.diaAtual, l.calc.diasPrevistos)}/${l.calc.diasPrevistos} — juros ${fmt(l.calc.juros)}`} />
+                ) : l.calc.diario ? (
+                  <ReportRow label={`Juros diário (${l.calc.taxaDia ? `${l.calc.taxaDia}% ao dia × ${l.calc.diasTotal} dias` : `${l.taxaJuros}% em ${l.calc.diasTotal} dias`}, ${rotuloDias(l.diasCobranca)})`} value={`${l.calc.diasContados}/${l.calc.diasTotal} dias — ${fmt(l.calc.juros)}`} />
                 ) : (
                   <ReportRow label={`Juros (${l.taxaJuros}% a cada ${l.calc.prazoDias}d)`} value={`${l.calc.periodos} período${l.calc.periodos > 1 ? "s" : ""} — ${fmt(l.calc.juros)}`} />
                 )}
@@ -4044,311 +5926,6 @@ function SummaryBox({ label, value }) {
   );
 }
 
-// ---------------- PAINEL ADMIN (/admin) ----------------
-// Cadastro das contas de quem usa o AGIOPAY. A tela é só a interface: quem
-// decide se a pessoa é admin e quem cria a conta é o servidor (api/admin.js).
-
-async function chamarAdmin(acao, dados = {}) {
-  const { data } = await supabase.auth.getSession();
-  const token = data.session?.access_token;
-  const r = await fetch("/api/admin", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-    body: JSON.stringify({ acao, ...dados }),
-  });
-  let json = {};
-  try {
-    json = await r.json();
-  } catch {
-    json = { erro: "O servidor do painel não respondeu. Confira se a API está publicada e as variáveis de ambiente configuradas." };
-  }
-  if (!r.ok || json.erro) {
-    const e = new Error(json.erro || "Erro inesperado.");
-    e.status = r.status;
-    throw e;
-  }
-  return json;
-}
-
-function gerarSenha() {
-  const chars = "abcdefghjkmnpqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789";
-  const arr = new Uint32Array(10);
-  crypto.getRandomValues(arr);
-  return Array.from(arr, (n) => chars[n % chars.length]).join("");
-}
-
-const fmtDataHora = (iso) => (iso ? new Date(iso).toLocaleDateString("pt-BR") : "—");
-
-function AdminPage() {
-  const [session, setSession] = useState(null);
-  const [authLoading, setAuthLoading] = useState(true);
-  const [usuarios, setUsuarios] = useState([]);
-  const [carregando, setCarregando] = useState(false);
-  const [erro, setErro] = useState("");
-  const [semAcesso, setSemAcesso] = useState(false);
-  const [busca, setBusca] = useState("");
-
-  useEffect(() => {
-    supabase.auth.getSession().then(({ data }) => {
-      setSession(data.session);
-      setAuthLoading(false);
-    });
-    const { data: listener } = supabase.auth.onAuthStateChange((_e, s) => setSession(s));
-    return () => listener.subscription.unsubscribe();
-  }, []);
-
-  const carregar = useCallback(async () => {
-    setCarregando(true);
-    setErro("");
-    try {
-      const r = await chamarAdmin("listar");
-      setUsuarios(r.usuarios);
-      setSemAcesso(false);
-    } catch (e) {
-      if (e.status === 403) setSemAcesso(true);
-      else setErro(e.message);
-    }
-    setCarregando(false);
-  }, []);
-
-  const userId = session?.user?.id;
-  useEffect(() => {
-    if (userId) carregar();
-  }, [userId, carregar]);
-
-  if (authLoading) return <CenteredMsg>Carregando…</CenteredMsg>;
-  if (!session) return <AuthScreen permitirEsqueci />;
-
-  if (semAcesso) {
-    return (
-      <div style={{ background: T.ink, fontFamily: "'Inter', system-ui, sans-serif" }} className="min-h-[100dvh] w-full flex items-center justify-center px-4">
-        <div style={CARD} className="w-full max-w-sm rounded-3xl p-7 text-center">
-          <ShieldCheck size={28} style={{ color: T.red, margin: "0 auto 10px" }} />
-          <h1 style={{ fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif", color: T.textPaper }} className="text-xl font-semibold mb-1.5">Sem acesso</h1>
-          <p style={{ color: T.muted }} className="text-sm mb-5">A conta {session.user.email} não é administradora.</p>
-          <div className="flex gap-2">
-            <a href="/" style={{ background: T.paperSoft, color: T.textPaper, border: `1px solid ${T.line}` }} className="flex-1 rounded-full py-2.5 text-sm font-medium">Ir pro app</a>
-            <button onClick={() => supabase.auth.signOut()} style={{ background: T.gold, color: T.onColor }} className="flex-1 rounded-full py-2.5 text-sm font-medium">Trocar conta</button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  const q = busca.trim().toLowerCase();
-  const lista = q ? usuarios.filter((u) => u.email.toLowerCase().includes(q) || u.nome.toLowerCase().includes(q)) : usuarios;
-  const atualizarUsuario = (u) => setUsuarios((us) => us.map((x) => (x.id === u.id ? u : x)));
-
-  return (
-    <div style={{ background: T.ink, fontFamily: "'Inter', system-ui, sans-serif" }} className="min-h-[100dvh] w-full">
-      <div className="max-w-3xl mx-auto px-4 pb-24 pt-6 sm:px-6 sm:pt-8">
-        <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
-          <div className="min-w-0">
-            <h1 style={{ fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif", color: T.textInk }} className="text-base flex items-center gap-2">
-              <Logo /> <span style={{ background: T.gold, color: T.onColor }} className="text-xs font-sans font-semibold rounded-full px-2 py-0.5 uppercase tracking-wide">admin</span>
-            </h1>
-            <p style={{ color: T.muted }} className="text-xs sm:text-sm mt-0.5 truncate">{session.user.email}</p>
-          </div>
-          <div className="flex items-center gap-2">
-            <a href="/" style={{ ...CARD, color: T.textInk, border: `1px solid ${T.line}` }} className="rounded-full px-4 py-2.5 text-sm">Ir pro app</a>
-            <button onClick={() => supabase.auth.signOut()} title="Sair" style={{ ...CARD, color: T.textInk, border: `1px solid ${T.line}` }} className="flex items-center justify-center rounded-full w-10 h-10">
-              <LogOut size={16} />
-            </button>
-          </div>
-        </div>
-
-        <AdminNovoUsuario onCriado={(u) => setUsuarios((us) => [u, ...us])} />
-
-        <div className="flex items-center justify-between gap-2 mb-3 mt-6">
-          <p style={{ color: T.textInk }} className="text-sm font-medium">Contas ({usuarios.length})</p>
-          <button onClick={carregar} style={{ color: T.goldSoft }} className="text-xs underline">{carregando ? "atualizando…" : "atualizar"}</button>
-        </div>
-        <div className="relative mb-3">
-          <Search size={16} style={{ color: T.muted }} className="absolute left-3.5 top-1/2 -translate-y-1/2" />
-          <input value={busca} onChange={(e) => setBusca(e.target.value)} placeholder="Buscar por nome ou email…" style={{ ...CARD, color: T.textInk, border: `1px solid ${T.line}` }} className="w-full rounded-full pl-9 pr-4 py-2.5 text-sm outline-none placeholder:opacity-50" />
-        </div>
-
-        {erro && <div style={{ background: T.redTint, color: T.red, border: "1px solid #F4C7C2" }} className="rounded-xl px-4 py-3 text-sm mb-3">{erro}</div>}
-
-        <div className="space-y-2">
-          {lista.map((u) => (
-            <AdminUsuarioRow key={u.id} usuario={u} euMesmo={u.id === session.user.id} onAtualizado={atualizarUsuario} />
-          ))}
-          {!carregando && lista.length === 0 && (
-            <div style={{ ...CARD, color: T.muted }} className="rounded-2xl p-6 text-center text-sm">Nenhuma conta encontrada.</div>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-}
-
-function AdminNovoUsuario({ onCriado }) {
-  const [nome, setNome] = useState("");
-  const [email, setEmail] = useState("");
-  const [senha, setSenha] = useState(() => gerarSenha());
-  const [busy, setBusy] = useState(false);
-  const [erro, setErro] = useState("");
-  const [criado, setCriado] = useState(null); // { email, senha }
-  const [copiado, setCopiado] = useState(false);
-
-  const faltando = [];
-  if (nome.trim().length < 2) faltando.push("nome");
-  if (!/\S+@\S+\.\S+/.test(email)) faltando.push("email válido");
-  if (senha.length < 6) faltando.push("senha com pelo menos 6 caracteres");
-
-  const criar = async () => {
-    setBusy(true);
-    setErro("");
-    try {
-      const r = await chamarAdmin("criar", { nome: nome.trim(), email: email.trim().toLowerCase(), senha });
-      onCriado(r.usuario);
-      setCriado({ email: r.usuario.email, senha });
-      setCopiado(false);
-      setNome("");
-      setEmail("");
-      setSenha(gerarSenha());
-    } catch (e) {
-      setErro(e.message);
-    }
-    setBusy(false);
-  };
-
-  const textoAcesso = criado ? `Seu acesso ao AGIOPAY:\n${window.location.origin}\nEmail: ${criado.email}\nSenha: ${criado.senha}\n\nNo primeiro acesso, aceite os termos de uso. Depois é só usar.` : "";
-  const copiar = async () => {
-    try {
-      await navigator.clipboard.writeText(textoAcesso);
-      setCopiado(true);
-    } catch {
-      setCopiado(false);
-    }
-  };
-
-  return (
-    <div style={CARD} className="rounded-2xl p-4 sm:p-5">
-      <p style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-lg font-semibold mb-3 flex items-center gap-2">
-        <Plus size={18} /> Cadastrar cliente
-      </p>
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-3">
-        <Field label="Nome">
-          <input style={inputStyle} className="w-full rounded-lg px-3 py-2.5 text-sm outline-none" value={nome} onChange={(e) => setNome(e.target.value)} placeholder="Nome da pessoa" />
-        </Field>
-        <Field label="Email">
-          <input style={inputStyle} type="email" className="w-full rounded-lg px-3 py-2.5 text-sm outline-none" value={email} onChange={(e) => setEmail(e.target.value)} placeholder="pessoa@email.com" />
-        </Field>
-      </div>
-      <Field label="Senha inicial">
-        <div className="flex gap-2">
-          <input style={inputStyle} className="flex-1 rounded-lg px-3 py-2.5 text-sm outline-none" value={senha} onChange={(e) => setSenha(e.target.value)} />
-          <button type="button" onClick={() => setSenha(gerarSenha())} style={{ background: T.paperSoft, color: T.textPaper, border: `1px solid ${T.line}` }} className="rounded-lg px-3 text-xs whitespace-nowrap">Gerar outra</button>
-        </div>
-      </Field>
-      {erro && <p style={{ color: T.red }} className="text-xs mb-3">{erro}</p>}
-      <SubmitButton valid={faltando.length === 0} busy={busy} label="Criar conta" busyLabel="Criando…" missing={faltando.join(", ")} onClick={criar} />
-
-      {criado && (
-        <div style={{ background: T.paperSoft, border: `1px solid ${T.green}` }} className="rounded-xl p-3 mt-4">
-          <p style={{ color: T.green }} className="text-sm font-medium mb-1.5 flex items-center gap-1.5"><Check size={14} /> Conta criada</p>
-          <pre style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-xs whitespace-pre-wrap mb-2">{textoAcesso}</pre>
-          <button onClick={copiar} style={{ background: T.green, color: T.onColor }} className="rounded-full px-4 py-1.5 text-xs font-medium">
-            {copiado ? "Copiado!" : "Copiar pra mandar no WhatsApp"}
-          </button>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function AdminUsuarioRow({ usuario: u, euMesmo, onAtualizado }) {
-  const [trocandoSenha, setTrocandoSenha] = useState(false);
-  const [novaSenha, setNovaSenha] = useState("");
-  const [busy, setBusy] = useState(false);
-  const [msg, setMsg] = useState("");
-  const [erro, setErro] = useState("");
-  const [confirmBloqueio, setConfirmBloqueio] = useState(false);
-
-  const salvarSenha = async () => {
-    setBusy(true);
-    setErro("");
-    setMsg("");
-    try {
-      await chamarAdmin("redefinir_senha", { id: u.id, senha: novaSenha });
-      setMsg(`Senha nova: ${novaSenha}`);
-      setTrocandoSenha(false);
-    } catch (e) {
-      setErro(e.message);
-    }
-    setBusy(false);
-  };
-
-  const alternarBloqueio = async () => {
-    setConfirmBloqueio(false);
-    setBusy(true);
-    setErro("");
-    setMsg("");
-    try {
-      const r = await chamarAdmin(u.bloqueado ? "desbloquear" : "bloquear", { id: u.id });
-      onAtualizado(r.usuario);
-    } catch (e) {
-      setErro(e.message);
-    }
-    setBusy(false);
-  };
-
-  return (
-    <div style={{ ...CARD, opacity: u.bloqueado ? 0.75 : 1 }} className="rounded-2xl px-4 py-3">
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="min-w-0">
-          <div style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="font-medium truncate flex items-center gap-1.5 flex-wrap">
-            {u.nome || "(sem nome)"}
-            {u.admin && <Tag cor={T.goldSoft}>admin</Tag>}
-            {u.bloqueado && <Tag cor={T.red}>bloqueado</Tag>}
-            {!u.ultimoAcesso && <Tag cor={T.muted}>nunca entrou</Tag>}
-          </div>
-          <div style={{ color: T.muted, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-xs mt-0.5 break-all">{u.email}</div>
-          <div style={{ color: T.muted }} className="text-[11px] mt-0.5">criado {fmtDataHora(u.criadoEm)} · último acesso {fmtDataHora(u.ultimoAcesso)}</div>
-        </div>
-        <div className="flex items-center gap-3 shrink-0">
-          <button onClick={() => { setTrocandoSenha((t) => !t); setNovaSenha(gerarSenha()); setMsg(""); }} style={{ color: T.goldSoft }} className="text-xs flex items-center gap-1">
-            <KeyRound size={12} /> Nova senha
-          </button>
-          {!euMesmo && (
-            <button onClick={() => setConfirmBloqueio(true)} disabled={busy} style={{ color: u.bloqueado ? T.green : T.red }} className="text-xs">
-              {u.bloqueado ? "Desbloquear" : "Bloquear"}
-            </button>
-          )}
-        </div>
-      </div>
-
-      {trocandoSenha && (
-        <div className="flex gap-2 mt-2.5">
-          <input style={inputStyle} className="flex-1 rounded-lg px-3 py-2 text-sm outline-none" value={novaSenha} onChange={(e) => setNovaSenha(e.target.value)} />
-          <button onClick={salvarSenha} disabled={busy || novaSenha.length < 6} style={{ background: novaSenha.length >= 6 ? T.green : T.line, color: novaSenha.length >= 6 ? T.onColor : T.muted }} className="rounded-lg px-3 text-xs font-medium disabled:cursor-not-allowed">
-            {busy ? "…" : "Salvar"}
-          </button>
-        </div>
-      )}
-      {msg && <p style={{ color: T.green, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-xs mt-2">{msg}</p>}
-      {erro && <p style={{ color: T.red }} className="text-xs mt-2">{erro}</p>}
-
-      {confirmBloqueio && (
-        <ConfirmModal
-          title={u.bloqueado ? `Desbloquear ${u.nome || u.email}?` : `Bloquear ${u.nome || u.email}?`}
-          message={u.bloqueado
-            ? "A pessoa volta a conseguir entrar no app. Os dados dela continuam como estavam."
-            : "A pessoa não consegue mais entrar no app (em até 1 hora ela é desconectada). Os dados dela NÃO são apagados — dá pra desbloquear depois."}
-          confirmLabel={u.bloqueado ? "Desbloquear" : "Bloquear"}
-          confirmColor={u.bloqueado ? T.green : T.red}
-          cancelLabel="Voltar"
-          onCancel={() => setConfirmBloqueio(false)}
-          onConfirm={alternarBloqueio}
-        />
-      )}
-    </div>
-  );
-}
-
 export default function App() {
-  const ehAdmin = typeof window !== "undefined" && /^\/admin\/?$/.test(window.location.pathname);
-  return <ErrorBoundary>{ehAdmin ? <AdminPage /> : <AppInner />}</ErrorBoundary>;
+  return <ErrorBoundary><AppInner /></ErrorBoundary>;
 }

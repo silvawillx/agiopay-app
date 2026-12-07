@@ -50,28 +50,16 @@ npm run dev
 
 Vai aparecer um link tipo `http://localhost:5173` — abra no navegador. Essa é a versão local do AGIOPAY, já conectada ao banco de dados de verdade.
 
-## 4. Como você vai criar a conta de cada cliente
+## 4. Como as pessoas criam conta
 
-Não existe cadastro público: a tela de login só tem o campo de entrar. As contas são criadas por você no painel **/admin** (abaixo). O antigo link `?dono=1` não existe mais.
+Cada pessoa cria a própria conta, na aba **Entrar → Criar conta grátis** (nome, email e senha). O plano Grátis vale até 10 clientes; para ter mais, ela escolhe um plano dentro do app e paga pelo Asaas. Não existe mais painel `/admin`.
 
-1. **Desative o cadastro público no Supabase** (obrigatório): vá em **Authentication → Sign In / Providers → Email** e desligue a opção de permitir novos cadastros. Sem isso, alguém que conheça o Supabase ainda conseguiria criar conta direto pela API, mesmo sem botão no app. As contas criadas pelo /admin continuam funcionando normalmente.
-2. **Termos de Uso**: na primeira vez que a pessoa entrar, o AGIOPAY mostra os Termos de Uso e ela só usa o app depois de aceitar.
-3. **Senha**: dentro do app, em "Minha conta", cada pessoa pode trocar a própria senha (recomendado logo no primeiro acesso, já que a senha inicial foi mandada por WhatsApp). Se ela esquecer, você define uma nova pelo /admin.
+1. **Termos e Política de Privacidade**: no cadastro a pessoa precisa aceitar os dois. Quem já tinha conta continua com o aceite anterior.
+2. **Contas liberadas** (ilimitadas, sem cobrança, para administração e testes): ficam na tabela `contas_liberadas` do banco (por email). Para liberar alguém, adicione o email lá antes de a pessoa criar a conta (ou ajuste a linha dela em `assinaturas`).
+3. **Senha e email**: a pessoa troca a senha em "Minha conta" e recupera pelo "Esqueci minha senha". Isso depende do envio de email do Supabase estar configurado (veja `LANCAMENTO.md`).
+4. **Contato**: defina `VITE_EMAIL_CONTATO` (no `.env.production`) para aparecer o email de suporte nos Termos, na Política e no app.
 
-### Painel /admin (jeito recomendado de cadastrar clientes)
-
-Acesse `https://seu-site.vercel.app/admin`, entre com a sua conta e cadastre nome, email e senha da pessoa. O painel já gera uma senha e um texto pronto pra copiar e mandar no WhatsApp. Pelo mesmo painel dá pra **trocar a senha** de alguém e **bloquear/desbloquear** uma conta (bloquear não apaga os dados).
-
-Configuração (uma vez só):
-
-1. No Supabase: **Project Settings → API** → copie a chave **service_role** (é secreta).
-2. Na Vercel: **Settings → Environment Variables**, adicione:
-   - `SUPABASE_SERVICE_ROLE_KEY` = a chave service_role (**sem** `VITE_` na frente — com `VITE_` ela vai parar no navegador e qualquer pessoa pega)
-   - `ADMIN_EMAILS` = o seu email de login (se forem vários, separe por vírgula)
-3. Faça um novo deploy (ou `git push`).
-4. Pra testar no seu computador, coloque as mesmas duas linhas no seu `.env` e rode `npm run dev` → `http://localhost:5173/admin`.
-
-Quem não estiver em `ADMIN_EMAILS` vê "Sem acesso", e a conferência é feita no servidor (`api/admin.js`), não só na tela. Na tela de login do /admin aparece "Esqueci minha senha", pra você mesmo recuperar o acesso.
+Antes de abrir ao público, siga o `LANCAMENTO.md`.
 
 ## 5. Reforço de segurança (rode antes de divulgar pra alguém)
 
@@ -83,6 +71,7 @@ Se for uma instalação nova, essas travas já vêm incluídas no `supabase_sche
 
 1. `supabase_migration_parcelas.sql`
 2. `supabase_migration_estornos.sql`: cancelar baixa passa a **marcar** o pagamento como cancelado (com data, hora e motivo) em vez de apagar. Também tira do app a permissão de apagar pagamento.
+3. `supabase_migration_planos.sql`: planos por quantidade de clientes (Grátis até 10, Básico até 50, Profissional até 100, Ilimitado). O banco recusa cliente novo acima do limite do plano e, para quem tem mais clientes do que o plano permite, deixa só consultar, baixar os dados e apagar. Contas da lista `contas_liberadas` são ilimitadas. Os preços ficam em `server/planos.js` (e podem ser trocados com as variáveis `ASAAS_VALOR_BASICO`, `ASAAS_VALOR_PROFISSIONAL` e `ASAAS_VALOR_ILIMITADO` na Vercel); os limites ficam na função `limite_do_plano()` desse arquivo — mude os dois juntos.
 
 O app mostra um aviso no topo dizendo qual arquivo ainda falta rodar.
 
@@ -113,7 +102,7 @@ Faça esse checklist com pelo menos 2 contas diferentes (a sua e a de um amigo, 
 - [ ] Tentar cadastrar um empréstimo com valor negativo ou zero — o botão de salvar deve continuar desabilitado
 - [ ] Testar os filtros da lista de clientes (Atrasados / Em aberto / Quitados) e as opções de ordenar (Nome, Maior saldo, Mais atrasados)
 - [ ] Clicar no seu nome no topo do app pra abrir "Minha conta", trocar o nome e trocar a senha
-- [ ] Abrir o link normal e confirmar que não tem opção de criar conta; abrir `/admin` com uma conta que não está em `ADMIN_EMAILS` e ver "Sem acesso"
+- [ ] Abrir o link normal sem estar logado: conferir as abas Entrar, Planos e Sobre, criar uma conta nova e entrar com ela
 - [ ] Salvar uma combinação de taxa/prazo como "modelo" e usá-la num novo empréstimo com um clique
 - [ ] Baixar o modelo de CSV, preencher com 2-3 clientes de teste, e importar — conferir se os clientes e empréstimos apareceram certos
 - [ ] Deixar um empréstimo vencendo hoje (ou já atrasado) e conferir se o sino no topo mostra a notificação
