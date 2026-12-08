@@ -3,12 +3,13 @@ import {
   Plus, X, TrendingUp, TrendingDown, Users, Wallet, Search, ChevronRight,
   Trash2, Check, Pencil, AlertTriangle, LogOut, Eye, EyeOff, FileDown, Sheet,
   ArrowLeft, Calendar, ShieldCheck, KeyRound, FileText, ChevronDown, ChevronUp, UserCircle, Upload, Bell,
-  CheckCheck, CalendarClock, Undo2, Sun, WifiOff, RefreshCw, HardDriveDownload, LayoutDashboard,
+  CheckCheck, CalendarClock, CalendarDays, Undo2, Sun, WifiOff, RefreshCw, HardDriveDownload, LayoutDashboard,
 } from "lucide-react";
 import {
   PieChart, Pie, Cell, ResponsiveContainer, Tooltip, LineChart, Line,
   XAxis, YAxis, CartesianGrid,
 } from "recharts";
+import { createPortal } from "react-dom";
 import { supabase } from "./supabaseClient";
 
 // ---- design tokens ----
@@ -265,6 +266,12 @@ function datasJurosDiario(dataEmprestimo, dias, pularFeriados, n) {
   return gerarDatasCobranca(ini, n, dias, pularFeriados).datas;
 }
 
+// datas de cobrança do pagamento semanal: 7, 14, 21... dias depois do empréstimo (uma por semana)
+function datasJurosSemanal(dataEmprestimo, n) {
+  if (!dataEmprestimo || !(n > 0)) return [];
+  return Array.from({ length: n }, (_, i) => addDias(dataEmprestimo, 7 * (i + 1)));
+}
+
 // empréstimo de juros diário: o juro total combinado (taxa × valor) é dividido
 // em partes iguais pelos dias de cobrança; a cada dia de cobrança que passa soma
 // uma parte, até chegar no total. O cliente paga quando e quanto puder.
@@ -344,7 +351,8 @@ function parcelaDiaria(valor, jurosTotalPct, vezes) {
 function calcularEmprestimoPagamentoDiario(l) {
   const hoje = hojeISO();
   const n = Math.max(1, l.prazoDias || 1);
-  const plano = datasJurosDiario(l.dataEmprestimo, l.diasCobranca, l.pularFeriados, n);
+  // semanal: uma cobrança a cada 7 dias; diário: nos dias de cobrança escolhidos
+  const plano = l.jurosSemanal ? datasJurosSemanal(l.dataEmprestimo, n) : datasJurosDiario(l.dataEmprestimo, l.diasCobranca, l.pularFeriados, n);
   const ultima = plano.length ? plano[plano.length - 1] : addDias(l.dataEmprestimo, n);
   const total = arred2(l.valor * (1 + (l.taxaJuros || 0) / 100));
   const vd = l.valorDiario || 0;
@@ -383,6 +391,7 @@ function calcularEmprestimoPagamentoDiario(l) {
 
   return {
     pagamentoDiario: true,
+    semanal: !!l.jurosSemanal,
     periodos: 1,
     prazoDias: n,
     juros: arred2(total - l.valor),
@@ -532,6 +541,12 @@ function validarEmprestimo(f, editando) {
     const n = parseInt(f.qtdParcelas || "0", 10);
     if (!(parseFloat(f.taxaJuros) >= 0)) falta.push("juros ao mês");
     if (!editando && !(n > 0 && n <= 120)) falta.push("quantidade de parcelas (1 a 120)");
+  } else if (f.tipo === "semanal") {
+    const n = parseInt(f.qtdParcelas || "0", 10);
+    const juros = parseFloat(f.taxaJuros);
+    if (!(juros >= 0)) falta.push("juros total");
+    else if (juros > 9999) falta.push("juros total menor (máx. 9.999%)");
+    if (!(n > 0 && n <= 104)) falta.push("quantas semanas (1 a 104)");
   } else if (f.tipo === "diario") {
     const taxaDia = parseFloat(f.taxaDia);
     const n = parseInt(f.qtdParcelas || "0", 10);
@@ -565,6 +580,7 @@ function fromRow(row, parcelasPorEmprestimo = {}) {
         dataEmprestimo: l.data_emprestimo,
         garantia: l.garantia || "",
         jurosDiario: l.juros_diario === true,
+        jurosSemanal: l.juros_semanal === true,
         parcelasMensais: l.parcelas_mensais === true,
         taxaDia: l.taxa_dia == null ? 0 : Number(l.taxa_dia),
         pagamentoDiario: l.valor_diario != null,
@@ -1276,6 +1292,25 @@ function AppInner() {
       }
       return true;
     }
+    if (data.tipo === "semanal") {
+      // mesmo modelo do pagamento diário (valor_diario), mas a cobrança é a cada 7 dias:
+      // taxa_juros = juro total %, prazo_dias = quantidade de semanas, valor_diario = parcela por semana
+      const n = parseInt(data.qtdParcelas, 10);
+      const { parcela } = parcelaDiaria(valor, parseFloat(data.taxaJuros), n);
+      const { error: err } = await supabase.from("emprestimos").insert({
+        user_id: user.id,
+        cliente_id: clienteId,
+        valor,
+        taxa_juros: parseFloat(data.taxaJuros),
+        prazo_dias: n,
+        data_emprestimo: data.dataEmprestimo,
+        garantia: data.garantia || null,
+        valor_diario: parcela,
+        juros_semanal: true,
+      });
+      if (err) { flashError("salvar o empréstimo", err); return false; }
+      return true;
+    }
     if (data.tipo === "diario") {
       const { error: err } = await supabase.from("emprestimos").insert({
         user_id: user.id,
@@ -1382,6 +1417,11 @@ function AppInner() {
       update.valor_diario = parcelaDiaria(parseFloat(data.valor), parseFloat(data.taxaJuros), n).parcela;
       update.dias_cobranca = data.diasCobranca;
       update.pular_feriados = data.pularFeriados;
+    } else if (data.tipo === "semanal") {
+      const n = parseInt(data.qtdParcelas, 10);
+      update.taxa_juros = parseFloat(data.taxaJuros);
+      update.prazo_dias = n;
+      update.valor_diario = parcelaDiaria(parseFloat(data.valor), parseFloat(data.taxaJuros), n).parcela;
     } else if (data.tipo === "diario") {
       update.taxa_juros = jurosTotalDiario(parseFloat(data.taxaDia), parseInt(data.qtdParcelas, 10));
       update.taxa_dia = parseFloat(data.taxaDia);
@@ -1649,7 +1689,7 @@ function AppInner() {
           if (cd.ehDiaDeCobranca && (previsto > 0.01 || pagoHoje > 0)) {
             itens.push({
               key: l.id, cliente: c, loan: l, parcela: null,
-              rotulo: cd.diaAtual >= cd.diasPrevistos ? "último dia: quitar" : `diária ${cd.diaAtual}/${cd.diasPrevistos}`,
+              rotulo: cd.diaAtual >= cd.diasPrevistos ? (cd.semanal ? "última semana: quitar" : "último dia: quitar") : `${cd.semanal ? "semanal" : "diária"} ${cd.diaAtual}/${cd.diasPrevistos}`,
               previsto, recebido: pagoHoje,
             });
           } else if (cd.atrasado) {
@@ -2937,7 +2977,7 @@ function ClientDossie({ client, onBack, onEditClient, onDeleteClient, onAddLoan,
           editando
           initial={{
             ...novoEmprestimoForm(),
-            tipo: editingLoan.pagamentoDiario ? "pagdiario" : editingLoan.parcelasMensais ? "mensal" : editingLoan.parcelado ? "parcelado" : editingLoan.jurosDiario ? "diario" : "unico",
+            tipo: editingLoan.pagamentoDiario ? (editingLoan.jurosSemanal ? "semanal" : "pagdiario") : editingLoan.parcelasMensais ? "mensal" : editingLoan.parcelado ? "parcelado" : editingLoan.jurosDiario ? "diario" : "unico",
             taxaDia: editingLoan.pagamentoDiario ? "" : editingLoan.jurosDiario ? String(editingLoan.taxaDia > 0 ? editingLoan.taxaDia : Math.round((editingLoan.taxaJuros / (editingLoan.prazoDias || 1)) * 100) / 100) : "",
             qtdParcelas: String(editingLoan.prazoDias),
             valor: String(editingLoan.valor),
@@ -2990,7 +3030,7 @@ function LoanCard({ loan, expanded, onToggle, onPay, onEditPayment, onRemovePaym
   const subtitulo = calc.parcelado
     ? `${calc.pagas}/${calc.parcelas.length} parcelas pagas` + (calc.atrasado ? ` · ${calc.atrasadas.length} atrasada${calc.atrasadas.length > 1 ? "s" : ""}` : "")
     : calc.pagamentoDiario
-    ? `${fmt(calc.valorDiario)} por dia` + (calc.atrasado ? ` · ${calc.diasAtraso}d de atraso` : calc.diaAtual >= calc.diasPrevistos ? " · último dia" : ` · dia ${calc.diaAtual}/${calc.diasPrevistos}`)
+    ? `${fmt(calc.valorDiario)} por ${calc.semanal ? "semana" : "dia"}` + (calc.atrasado ? ` · ${calc.diasAtraso}d de atraso` : calc.diaAtual >= calc.diasPrevistos ? ` · ${calc.semanal ? "última semana" : "último dia"}` : ` · ${calc.semanal ? "semana" : "dia"} ${calc.diaAtual}/${calc.diasPrevistos}`)
     : calc.diario
     ? (calc.taxaDia ? `${calc.taxaDia}% ao dia × ${calc.diasTotal} dias` : `${loan.taxaJuros}% em ${calc.diasTotal} dias`) + (calc.atrasado ? ` · ${calc.diasAtraso}d de atraso` : ` · juro ${calc.diasContados}/${calc.diasTotal} dias`)
     : `${loan.taxaJuros}% a.m.` + (calc.atrasado ? ` · ${calc.diasAtraso}d de atraso` : ` · ${calc.periodos} período${calc.periodos > 1 ? "s" : ""}`);
@@ -3054,7 +3094,7 @@ function LoanCard({ loan, expanded, onToggle, onPay, onEditPayment, onRemovePaym
               </>
             ) : calc.pagamentoDiario ? (
               <>
-                <Row label={`Parcela por dia (${calc.diasPrevistos}×)`} value={fmt(calc.valorDiario)} />
+                <Row label={`Parcela por ${calc.semanal ? "semana" : "dia"} (${calc.diasPrevistos}×)`} value={fmt(calc.valorDiario)} />
                 {!positivo && (calc.cobrarHoje > 0.01 || calc.ehDiaDeCobranca) && (
                   <Row label={calc.diaAtual >= calc.diasPrevistos ? "Cobrar hoje (quitar tudo)" : "Cobrar hoje"} value={fmt(calc.cobrarHoje)} bold color={calc.atrasado ? T.red : undefined} />
                 )}
@@ -3079,7 +3119,7 @@ function LoanCard({ loan, expanded, onToggle, onPay, onEditPayment, onRemovePaym
             <Row label="Já pago" value={fmt(calc.totalPago)} color={T.greenSoft} />
             <Row label="Saldo em aberto" value={positivo ? "Quitado" : fmt(calc.saldo)} color={positivo ? T.green : T.red} bold />
             {loan.parcelasMensais && <Row label="Juros" value={`${loan.taxaJuros}% ao mês`} />}
-            {(calc.diario || calc.pagamentoDiario || (calc.parcelado && !loan.parcelasMensais)) && <Row label="Cobrança" value={rotuloDias(loan.diasCobranca) + (loan.pularFeriados ? ", sem feriados" : "")} />}
+            {(calc.diario || calc.pagamentoDiario || (calc.parcelado && !loan.parcelasMensais)) && <Row label="Cobrança" value={calc.semanal ? "a cada 7 dias" : rotuloDias(loan.diasCobranca) + (loan.pularFeriados ? ", sem feriados" : "")} />}
             {loan.garantia && <Row label="Garantia" value={loan.garantia} />}
           </div>
 
@@ -4099,7 +4139,7 @@ function SobrePublico({ onComecar, onPlanos }) {
   const recursos = [
     [Sun, "Hoje", "Veja de manhã quem você precisa cobrar hoje e quem já está atrasado."],
     [Users, "Clientes e empréstimos", "Telefone, garantia e observações. CPF e endereço são opcionais."],
-    [CalendarClock, "Vários jeitos de cobrar", "Pagamento único, juros por dia, parcelado mensal e pagamento diário com valor fixo."],
+    [CalendarClock, "Vários jeitos de cobrar", "Pagamento único, juros por dia, parcela por semana ou por mês e pagamento diário com valor fixo."],
     [CheckCheck, "Baixas e estornos", "Pagamento parcial vale: o que faltou continua na conta. Se errar, cancele a baixa e o motivo fica registrado."],
     [Wallet, "Caixa e Resumo", "Quanto entrou, quanto falta entrar e como sua carteira evolui mês a mês."],
     [WifiOff, "Funciona na rua", "Dê baixa mesmo sem internet. Quando o sinal voltar, o AGIOPAY envia tudo."],
@@ -5278,13 +5318,75 @@ function DatasParcelasEditor({ form, setForm, geradas, puladas }) {
 }
 
 // campos do empréstimo, usados no cadastro de cliente e no "novo empréstimo"
-function LoanFields({ form, setForm, editando, presets = [], onSavePreset, onRemovePreset }) {
+// true quando a tela tem a largura de computador (o resumo do empréstimo vai para a coluna da direita)
+function useMediaQuery(consulta) {
+  const [casa, setCasa] = useState(() => typeof window !== "undefined" && !!window.matchMedia && window.matchMedia(consulta).matches);
+  useEffect(() => {
+    if (!window.matchMedia) return undefined;
+    const mq = window.matchMedia(consulta);
+    const aoMudar = () => setCasa(mq.matches);
+    mq.addEventListener("change", aoMudar);
+    return () => mq.removeEventListener("change", aoMudar);
+  }, [consulta]);
+  return casa;
+}
+
+// bloco com título pequeno e linha separando do anterior: deixa a janela do empréstimo em "etapas"
+function Secao({ titulo, children, primeira = false }) {
+  return (
+    <section style={primeira ? undefined : { borderTop: `1px solid ${T.line}` }} className={primeira ? "mb-2" : "pt-3.5 mt-1 mb-2"}>
+      <p style={{ color: T.muted }} className="text-[11px] uppercase tracking-wide font-semibold mb-2.5">{titulo}</p>
+      {children}
+    </section>
+  );
+}
+
+// jeitos de cobrar: cada um com um nome e uma frase curta, para a pessoa escolher sem precisar ler o resto
+const TIPOS_JUROS = [
+  ["pagdiario", "Pagamento diário", "Parcela igual por dia", CalendarClock],
+  ["diario", "Juros diário", "% ao dia, paga quando puder", TrendingUp],
+  ["semanal", "Juros semanal", "Parcela igual por semana", CalendarDays],
+  ["mensal", "Parcelado mensal", "Parcelas iguais por mês", Calendar],
+  ["unico", "Pagamento único", "% por prazo, paga no fim", Wallet],
+];
+function TipoJurosPicker({ tipo, onPick }) {
+  return (
+    <div className="mb-4">
+      <p style={{ color: T.muted }} className="text-[11px] uppercase tracking-wide font-semibold mb-2">Como vai cobrar</p>
+      <div className="grid grid-cols-2 gap-2">
+        {TIPOS_JUROS.map(([k, titulo, dica, Icone], i) => {
+          const ativo = tipo === k;
+          return (
+            <button
+              key={k}
+              type="button"
+              aria-pressed={ativo}
+              onClick={() => onPick(k)}
+              style={{ background: ativo ? T.goldTint : T.paper, border: `${ativo ? 2 : 1}px solid ${ativo ? T.gold : T.line}`, boxShadow: ativo ? "none" : T.shadow }}
+              className={`rounded-xl p-2.5 text-left min-h-[62px] ${i === TIPOS_JUROS.length - 1 && TIPOS_JUROS.length % 2 === 1 ? "col-span-2" : ""}`}
+            >
+              <span style={{ color: ativo ? T.goldSoft : T.textPaper }} className="flex items-center gap-1.5 text-[13px] font-semibold leading-tight">
+                <Icone size={15} className="shrink-0" /> {titulo}
+              </span>
+              <span style={{ color: T.muted }} className="block text-[11px] leading-tight mt-1">{dica}</span>
+            </button>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function LoanFields({ form, setForm, editando, presets = [], onSavePreset, onRemovePreset, destino = null }) {
   const set = (campo) => (v) => setForm((f) => ({ ...f, [campo]: v }));
   const parcelado = form.tipo === "parcelado";
   const diario = form.tipo === "diario";
   const mensal = form.tipo === "mensal";
+  const semanal = form.tipo === "semanal";
   const pagdiario = form.tipo === "pagdiario";
   const [mostrarTabela, setMostrarTabela] = useState(false);
+  // no computador o resumo aparece na coluna da direita (destino); no celular, logo abaixo dos campos
+  const resumo = (r) => (destino ? createPortal(<ResumoAoVivo r={r} />, destino) : <ResumoAoVivo r={r} />);
   const prevPagDiario = useMemo(() => {
     if (!pagdiario) return null;
     const valor = parseFloat(form.valor);
@@ -5359,10 +5461,35 @@ function LoanFields({ form, setForm, editando, presets = [], onSavePreset, onRem
     };
   }, [diario, form.taxaDia, form.qtdParcelas, form.valor, form.dataEmprestimo, form.diasCobranca, form.pularFeriados]);
 
+  const prevSemanal = useMemo(() => {
+    if (!semanal) return null;
+    const valor = parseFloat(form.valor);
+    const juros = form.taxaJuros === "" ? NaN : parseFloat(form.taxaJuros);
+    const n = parseInt(form.qtdParcelas || "0", 10);
+    if (!(valor > 0)) return null;
+    if (!form.dataEmprestimo) return { dica: "Informe a data do empréstimo." };
+    if (!(n > 0 && n <= 104)) return { dica: "Informe em quantas semanas (1 a 104) para ver o resumo." };
+    if (!(juros >= 0)) return { dica: "Informe o juro total (%)." };
+    if (juros > 9999) return { dica: "Use um juro total de até 9.999%." };
+    const datas = datasJurosSemanal(form.dataEmprestimo, n);
+    const { total, parcela, ultima } = parcelaDiaria(valor, juros, n);
+    const fim = datas[datas.length - 1];
+    return {
+      linhas: [
+        { label: `Parcela por semana (${n}×)`, value: fmt(parcela), bold: true },
+        { label: `Juro total (${juros}%)`, value: fmt(total - valor), color: T.greenSoft },
+        { label: "Total a receber", value: fmt(total), bold: true },
+        { label: "Primeira semana", value: fmtData(datas[0]) },
+        { label: "Última semana", value: `${fmtData(fim)}${ultima !== parcela ? ` · ${fmt(ultima)}` : ""}` },
+      ],
+      frase: `Empréstimo de ${fmt(valor)} em ${n}× de ${fmt(parcela)} por semana, de ${fmtData(datas[0])} a ${fmtData(fim)}. Total a pagar: ${fmt(total)} (${fmt(total - valor)} de juros, ${juros}% sobre o valor). Se pagar menos numa semana, o que faltar soma na cobrança da semana seguinte.`,
+    };
+  }, [semanal, form.valor, form.taxaJuros, form.qtdParcelas, form.dataEmprestimo]);
+
   const { datas, geradas, puladas } = useMemo(() => (parcelado && !editando ? datasDoForm(form) : { datas: [], geradas: [], puladas: [] }), [form, parcelado, editando]);
 
   const previewUnico = useMemo(() => {
-    if (parcelado || diario || mensal || pagdiario) return null;
+    if (parcelado || diario || semanal || mensal || pagdiario) return null;
     const valor = parseFloat(form.valor);
     const taxa = parseFloat(form.taxaJuros) || 0;
     if (!(valor > 0) || !form.dataEmprestimo) return null;
@@ -5379,7 +5506,7 @@ function LoanFields({ form, setForm, editando, presets = [], onSavePreset, onRem
       ],
       frase: `Empréstimo de ${fmt(valor)} com juros de ${taxa}% a cada ${prazoDias} dias. Até ${fmtData(addDias(form.dataEmprestimo, prazoDias))} deve ${fmt(valor + jurosPeriodo)}; passando disso, soma mais ${fmt(jurosPeriodo)} a cada ${prazoDias} dias. Pode pagar quando e quanto puder.`,
     };
-  }, [parcelado, diario, mensal, pagdiario, form.valor, form.taxaJuros, form.dataEmprestimo, form.prazoDias]);
+  }, [parcelado, diario, semanal, mensal, pagdiario, form.valor, form.taxaJuros, form.dataEmprestimo, form.prazoDias]);
 
   const valor = parseFloat(form.valor) || 0;
   const valorParcela = parseFloat(form.valorParcela) || 0;
@@ -5388,47 +5515,56 @@ function LoanFields({ form, setForm, editando, presets = [], onSavePreset, onRem
   return (
     <>
       {!editando && (
-        <div className="grid grid-cols-2 gap-1 mb-4 p-1 rounded-2xl" style={{ background: T.paperSoft, border: `1px solid ${T.line}` }}>
-          {[["pagdiario", "Pagamento diário"], ["diario", "Juros diário"], ["mensal", "Parcelado mensal"], ["unico", "Pagamento único"]].map(([k, label]) => (
-            <button key={k} type="button" onClick={() => set("tipo")(k)} style={{ background: form.tipo === k ? T.paper : "transparent", color: form.tipo === k ? T.goldSoft : T.muted, boxShadow: form.tipo === k ? T.shadow : "none" }} className="rounded-full py-2.5 text-xs font-medium">
-              {label}
-            </button>
-          ))}
-        </div>
+        <TipoJurosPicker
+          tipo={form.tipo}
+          onPick={(k) => setForm((f) => ({
+            ...f,
+            tipo: k,
+            // 30 é o padrão de "dias"; para semanas o padrão é 4 (só troca se a pessoa não mexeu no número)
+            ...(k === "semanal" && f.qtdParcelas === "30" ? { qtdParcelas: "4" } : {}),
+            ...(f.tipo === "semanal" && k !== "semanal" && f.qtdParcelas === "4" ? { qtdParcelas: "30" } : {}),
+          }))}
+        />
       )}
 
       {pagdiario ? (
         <>
-          <div className="grid grid-cols-2 gap-x-3">
-            <Field label="Valor emprestado">
-              <DecimalField value={form.valor} onChange={set("valor")} placeholder="0,00" />
-            </Field>
-            <Field label="Data do empréstimo">
-              <DateField value={form.dataEmprestimo} onChange={set("dataEmprestimo")} />
-            </Field>
-          </div>
+          <Secao titulo="Valor e data" primeira>
+            <div className="grid grid-cols-2 gap-x-3">
+              <Field label="Valor emprestado">
+                <DecimalField value={form.valor} onChange={set("valor")} placeholder="0,00" />
+              </Field>
+              <Field label="Data do empréstimo">
+                <DateField value={form.dataEmprestimo} onChange={set("dataEmprestimo")} />
+              </Field>
+            </div>
+          </Secao>
 
-          <div className="grid grid-cols-2 gap-x-3">
-            <Field label="Quantas vezes (dias)">
-              <IntegerField value={form.qtdParcelas} onChange={set("qtdParcelas")} placeholder="20" />
-            </Field>
-            <Field label="Juros total %">
-              <DecimalField value={form.taxaJuros} onChange={set("taxaJuros")} placeholder="20" />
-            </Field>
-          </div>
+          <Secao titulo="Juros e prazo">
+            <div className="grid grid-cols-2 gap-x-3">
+              <Field label="Quantas vezes (dias)">
+                <IntegerField value={form.qtdParcelas} onChange={set("qtdParcelas")} placeholder="20" />
+              </Field>
+              <Field label="Juros total %">
+                <DecimalField value={form.taxaJuros} onChange={set("taxaJuros")} placeholder="20" />
+              </Field>
+            </div>
+          </Secao>
 
-          <DiasCobrancaPicker dias={form.diasCobranca} onChange={set("diasCobranca")} />
+          <Secao titulo="Dias de cobrança">
+            <DiasCobrancaPicker dias={form.diasCobranca} onChange={set("diasCobranca")} />
 
-          <label className="flex items-center gap-2 mb-3.5 text-sm cursor-pointer" style={{ color: T.textPaper }}>
-            <input type="checkbox" checked={form.pularFeriados} onChange={(e) => set("pularFeriados")(e.target.checked)} className="w-4 h-4 accent-[#3E6B4C]" />
-            Pular feriados nacionais
-          </label>
+            <label className="flex items-center gap-2 mb-3.5 text-sm cursor-pointer" style={{ color: T.textPaper }}>
+              <input type="checkbox" checked={form.pularFeriados} onChange={(e) => set("pularFeriados")(e.target.checked)} className="w-4 h-4 accent-[#3E6B4C]" />
+              Pular feriados nacionais
+            </label>
+          </Secao>
 
           <p style={{ color: T.muted }} className="text-xs mb-3">
             O juro é fixo no total e a parcela por dia é sempre a mesma (valor + juro ÷ vezes). O que o cliente deixar de pagar num dia soma automaticamente na cobrança do dia seguinte.
           </p>
 
-          <ResumoAoVivo r={prevPagDiario} />
+          {resumo(prevPagDiario)}
 
           <button type="button" onClick={() => setMostrarTabela(true)} style={{ color: T.green }} className="text-xs font-medium mb-2 py-2.5">
             Ver tabela de valores
@@ -5437,14 +5573,16 @@ function LoanFields({ form, setForm, editando, presets = [], onSavePreset, onRem
         </>
       ) : mensal ? (
         <>
-          <div className="grid grid-cols-2 gap-x-3">
-            <Field label="Valor emprestado">
-              <DecimalField value={form.valor} onChange={set("valor")} placeholder="0,00" />
-            </Field>
-            <Field label="Data do empréstimo">
-              <DateField value={form.dataEmprestimo} onChange={set("dataEmprestimo")} />
-            </Field>
-          </div>
+          <Secao titulo="Valor e data" primeira>
+            <div className="grid grid-cols-2 gap-x-3">
+              <Field label="Valor emprestado">
+                <DecimalField value={form.valor} onChange={set("valor")} placeholder="0,00" />
+              </Field>
+              <Field label="Data do empréstimo">
+                <DateField value={form.dataEmprestimo} onChange={set("dataEmprestimo")} />
+              </Field>
+            </div>
+          </Secao>
 
           {editando ? (
             <p style={{ color: T.muted }} className="text-xs mb-4">
@@ -5452,60 +5590,98 @@ function LoanFields({ form, setForm, editando, presets = [], onSavePreset, onRem
             </p>
           ) : (
             <>
-              <div className="grid grid-cols-2 gap-x-3">
-                <Field label="Juros % ao mês">
-                  <DecimalField value={form.taxaJuros} onChange={set("taxaJuros")} placeholder="10" />
-                </Field>
-                <Field label="Qtd. de parcelas">
-                  <IntegerField value={form.qtdParcelas} onChange={set("qtdParcelas")} placeholder="6" />
-                </Field>
-              </div>
-              <div className="grid grid-cols-2 gap-x-3">
-                <Field label="Primeira parcela">
-                  <DateField value={form.primeiraParcela || addMeses(form.dataEmprestimo || hojeISO(), 1)} onChange={set("primeiraParcela")} />
-                </Field>
-              </div>
+              <Secao titulo="Juros e parcelas">
+                <div className="grid grid-cols-2 gap-x-3">
+                  <Field label="Juros % ao mês">
+                    <DecimalField value={form.taxaJuros} onChange={set("taxaJuros")} placeholder="10" />
+                  </Field>
+                  <Field label="Qtd. de parcelas">
+                    <IntegerField value={form.qtdParcelas} onChange={set("qtdParcelas")} placeholder="6" />
+                  </Field>
+                </div>
+                <div className="grid grid-cols-2 gap-x-3">
+                  <Field label="Primeira parcela">
+                    <DateField value={form.primeiraParcela || addMeses(form.dataEmprestimo || hojeISO(), 1)} onChange={set("primeiraParcela")} />
+                  </Field>
+                </div>
+              </Secao>
 
               <p style={{ color: T.muted }} className="text-xs mb-3">
                 O juro é simples: % ao mês × número de meses, sobre o valor emprestado, dividido em parcelas iguais. As parcelas caem no mesmo dia de cada mês e você pode mudar valor e data de cada uma depois.
               </p>
 
-              <ResumoAoVivo r={prevMensal} />
+              {resumo(prevMensal)}
             </>
           )}
         </>
-      ) : diario ? (
+      ) : semanal ? (
         <>
-          <div className="grid grid-cols-2 gap-x-3">
-            <Field label="Valor emprestado">
-              <DecimalField value={form.valor} onChange={set("valor")} placeholder="0,00" />
-            </Field>
-            <Field label="Data do empréstimo">
-              <DateField value={form.dataEmprestimo} onChange={set("dataEmprestimo")} />
-            </Field>
-          </div>
+          <Secao titulo="Valor e data" primeira>
+            <div className="grid grid-cols-2 gap-x-3">
+              <Field label="Valor emprestado">
+                <DecimalField value={form.valor} onChange={set("valor")} placeholder="0,00" />
+              </Field>
+              <Field label="Data do empréstimo">
+                <DateField value={form.dataEmprestimo} onChange={set("dataEmprestimo")} />
+              </Field>
+            </div>
+          </Secao>
 
-          <div className="grid grid-cols-2 gap-x-3">
-            <Field label="Juros % ao dia">
-              <DecimalField value={form.taxaDia} onChange={set("taxaDia")} placeholder="1" />
-            </Field>
-            <Field label="Por quantos dias">
-              <IntegerField value={form.qtdParcelas} onChange={set("qtdParcelas")} placeholder="30" />
-            </Field>
-          </div>
-
-          <DiasCobrancaPicker titulo="Dias que contam juro" dias={form.diasCobranca} onChange={set("diasCobranca")} />
-
-          <label className="flex items-center gap-2 mb-3.5 text-sm cursor-pointer" style={{ color: T.textPaper }}>
-            <input type="checkbox" checked={form.pularFeriados} onChange={(e) => set("pularFeriados")(e.target.checked)} className="w-4 h-4 accent-[#3E6B4C]" />
-            Pular feriados nacionais
-          </label>
+          <Secao titulo="Juros e prazo">
+            <div className="grid grid-cols-2 gap-x-3">
+              <Field label="Juros total %">
+                <DecimalField value={form.taxaJuros} onChange={set("taxaJuros")} placeholder="30" />
+              </Field>
+              <Field label="Quantas semanas">
+                <IntegerField value={form.qtdParcelas} onChange={set("qtdParcelas")} placeholder="4" />
+              </Field>
+            </div>
+          </Secao>
 
           <p style={{ color: T.muted }} className="text-xs mb-3">
-            O juro soma a % ao dia sobre o valor emprestado, só nos dias marcados abaixo (ex.: tire sábado e domingo), pelo número de dias que você escolher. Depois disso o juro para. O cliente paga quando e quanto puder, e quem paga antes deve só o juro dos dias que passaram.
+            O juro é um total em cima do valor emprestado (ex.: R$ 1.000 + 30% = R$ 1.300) e a parcela é sempre a mesma por semana: o total ÷ as semanas. A cobrança cai a cada 7 dias depois da data do empréstimo. O que o cliente deixar de pagar numa semana soma na cobrança da semana seguinte.
           </p>
 
-          <ResumoAoVivo r={prevDiario} />
+          {resumo(prevSemanal)}
+        </>
+      ) : diario ? (
+        <>
+          <Secao titulo="Valor e data" primeira>
+            <div className="grid grid-cols-2 gap-x-3">
+              <Field label="Valor emprestado">
+                <DecimalField value={form.valor} onChange={set("valor")} placeholder="0,00" />
+              </Field>
+              <Field label="Data do empréstimo">
+                <DateField value={form.dataEmprestimo} onChange={set("dataEmprestimo")} />
+              </Field>
+            </div>
+          </Secao>
+
+          <Secao titulo="Juros e prazo">
+            <div className="grid grid-cols-2 gap-x-3">
+              <Field label="Juros % ao dia">
+                <DecimalField value={form.taxaDia} onChange={set("taxaDia")} placeholder="1" />
+              </Field>
+              <Field label="Por quantos dias">
+                <IntegerField value={form.qtdParcelas} onChange={set("qtdParcelas")} placeholder="30" />
+              </Field>
+            </div>
+          </Secao>
+
+          <Secao titulo="Dias que contam juro">
+            <DiasCobrancaPicker titulo="Dias que contam juro" dias={form.diasCobranca} onChange={set("diasCobranca")} />
+
+            <label className="flex items-center gap-2 mb-3.5 text-sm cursor-pointer" style={{ color: T.textPaper }}>
+              <input type="checkbox" checked={form.pularFeriados} onChange={(e) => set("pularFeriados")(e.target.checked)} className="w-4 h-4 accent-[#3E6B4C]" />
+              Pular feriados nacionais
+            </label>
+          </Secao>
+
+          <p style={{ color: T.muted }} className="text-xs mb-3">
+            O juro soma a % ao dia sobre o valor emprestado, só nos dias marcados acima (ex.: tire sábado e domingo), pelo número de dias que você escolher. Depois disso o juro para. O cliente paga quando e quanto puder, e quem paga antes deve só o juro dos dias que passaram.
+          </p>
+
+          {resumo(prevDiario)}
         </>
       ) : parcelado ? (
         <>
@@ -5560,32 +5736,37 @@ function LoanFields({ form, setForm, editando, presets = [], onSavePreset, onRem
         </>
       ) : (
         <>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-3">
-            <Field label="Valor emprestado">
-              <DecimalField value={form.valor} onChange={set("valor")} placeholder="0,00" />
-            </Field>
-            <Field label="Juros % a.m.">
-              <DecimalField value={form.taxaJuros} onChange={set("taxaJuros")} placeholder="30" />
-            </Field>
-          </div>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-3">
-            <Field label="Data do empréstimo">
-              <DateField value={form.dataEmprestimo} onChange={set("dataEmprestimo")} />
-            </Field>
-            <Field label="Prazo (dias)">
-              <IntegerField value={form.prazoDias} onChange={set("prazoDias")} placeholder="30" />
-            </Field>
-          </div>
+          <Secao titulo="Valor e juros" primeira>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-3">
+              <Field label="Valor emprestado">
+                <DecimalField value={form.valor} onChange={set("valor")} placeholder="0,00" />
+              </Field>
+              <Field label="Juros % a.m.">
+                <DecimalField value={form.taxaJuros} onChange={set("taxaJuros")} placeholder="30" />
+              </Field>
+            </div>
+          </Secao>
 
-          <PresetChips
-            presets={presets}
-            onPick={(p) => setForm((f) => ({ ...f, taxaJuros: String(p.taxaJuros), prazoDias: String(p.prazoDias) }))}
-            onSave={() => onSavePreset(parseFloat(form.taxaJuros), parseInt(form.prazoDias || "0", 10))}
-            onRemove={onRemovePreset}
-            podeSalvar={parseFloat(form.taxaJuros) >= 0 && parseInt(form.prazoDias || "0", 10) > 0}
-          />
+          <Secao titulo="Data e prazo">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-3">
+              <Field label="Data do empréstimo">
+                <DateField value={form.dataEmprestimo} onChange={set("dataEmprestimo")} />
+              </Field>
+              <Field label="Prazo (dias)">
+                <IntegerField value={form.prazoDias} onChange={set("prazoDias")} placeholder="30" />
+              </Field>
+            </div>
 
-          <ResumoAoVivo r={previewUnico} />
+            <PresetChips
+              presets={presets}
+              onPick={(p) => setForm((f) => ({ ...f, taxaJuros: String(p.taxaJuros), prazoDias: String(p.prazoDias) }))}
+              onSave={() => onSavePreset(parseFloat(form.taxaJuros), parseInt(form.prazoDias || "0", 10))}
+              onRemove={onRemovePreset}
+              podeSalvar={parseFloat(form.taxaJuros) >= 0 && parseInt(form.prazoDias || "0", 10) > 0}
+            />
+          </Secao>
+
+          {resumo(previewUnico)}
         </>
       )}
 
@@ -5599,6 +5780,8 @@ function LoanFields({ form, setForm, editando, presets = [], onSavePreset, onRem
 function ClientLoanForm({ title, initial, onClose, onSave, presets = [], onSavePreset, onRemovePreset }) {
   const [form, setForm] = useState(initial);
   const [saving, setSaving] = useState(false);
+  const computador = useMediaQuery("(min-width: 1024px)");
+  const [destino, setDestino] = useState(null); // onde o resumo aparece no computador (coluna da direita)
 
   const faltando = [];
   if (!form.nome.trim()) faltando.push("nome");
@@ -5607,16 +5790,20 @@ function ClientLoanForm({ title, initial, onClose, onSave, presets = [], onSaveP
   const valid = faltando.length === 0;
 
   const handleSave = async () => { setSaving(true); await onSave(form); setSaving(false); };
+  const botaoSalvar = <SubmitButton valid={valid} busy={saving} label="Salvar" busyLabel="Salvando…" missing={faltando.join(", ")} onClick={handleSave} className="mt-2" />;
 
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center">
       <div onClick={onClose} className="absolute inset-0" style={OVERLAY} />
-      <div style={CARD} className="relative w-full sm:max-w-lg rounded-t-3xl sm:rounded-3xl p-5 sm:p-6 max-h-[90dvh] overflow-y-auto">
+      <div style={CARD} className="relative w-full sm:max-w-lg lg:max-w-4xl rounded-t-3xl sm:rounded-3xl p-5 sm:p-6 max-h-[90dvh] overflow-y-auto">
         <div className="flex items-center justify-between mb-5">
           <h2 style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-xl font-semibold">{title}</h2>
           <button onClick={onClose} aria-label="Fechar" className="p-2 -m-2"><X size={20} style={{ color: T.muted }} /></button>
         </div>
 
+        <div className={computador ? "grid grid-cols-[minmax(0,1fr)_340px] gap-8 items-start" : ""}>
+        <div className="min-w-0">
+        <Secao titulo="Dados do cliente" primeira>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-3">
           <Field label="Nome">
             <input style={inputStyle} className="w-full rounded-lg px-3 py-2.5 text-sm outline-none" value={form.nome} onChange={(e) => setForm({ ...form, nome: e.target.value })} placeholder="Nome do cliente" />
@@ -5634,13 +5821,25 @@ function ClientLoanForm({ title, initial, onClose, onSave, presets = [], onSaveP
           </Field>
         </div>
 
-        <LoanFields form={form} setForm={setForm} presets={presets} onSavePreset={onSavePreset} onRemovePreset={onRemovePreset} />
+        </Secao>
+
+        <Secao titulo="Empréstimo">
+        <LoanFields form={form} setForm={setForm} presets={presets} onSavePreset={onSavePreset} onRemovePreset={onRemovePreset} destino={computador ? destino : null} />
+        </Secao>
 
         <Field label="Observações (opcional)">
           <textarea style={inputStyle} rows={3} className="w-full rounded-lg px-3 py-2.5 text-sm outline-none resize-none" value={form.observacoes || ""} onChange={(e) => setForm({ ...form, observacoes: e.target.value })} placeholder="Ex: prometeu pagar dia 5…" />
         </Field>
 
-        <SubmitButton valid={valid} busy={saving} label="Salvar" busyLabel="Salvando…" missing={faltando.join(", ")} onClick={handleSave} className="mt-2" />
+        {!computador && botaoSalvar}
+        </div>
+        {computador && (
+          <aside className="sticky top-0 min-w-0">
+            <div ref={setDestino} />
+            {botaoSalvar}
+          </aside>
+        )}
+        </div>
       </div>
     </div>
   );
@@ -5650,24 +5849,36 @@ function ClientLoanForm({ title, initial, onClose, onSave, presets = [], onSaveP
 function LoanForm({ title, initial, editando = false, onClose, onSave, presets = [], onSavePreset, onRemovePreset }) {
   const [form, setForm] = useState(initial);
   const [saving, setSaving] = useState(false);
+  const computador = useMediaQuery("(min-width: 1024px)");
+  const [destino, setDestino] = useState(null);
 
   const faltando = validarEmprestimo(form, editando);
   const valid = faltando.length === 0;
 
   const handleSave = async () => { setSaving(true); await onSave(form); setSaving(false); };
+  const botaoSalvar = <SubmitButton valid={valid} busy={saving} label="Salvar" busyLabel="Salvando…" missing={faltando.join(", ")} onClick={handleSave} className="mt-2" />;
 
   return (
     <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center">
       <div onClick={onClose} className="absolute inset-0" style={OVERLAY} />
-      <div style={CARD} className="relative w-full sm:max-w-md rounded-t-3xl sm:rounded-3xl p-5 sm:p-6 max-h-[90dvh] overflow-y-auto">
+      <div style={CARD} className="relative w-full sm:max-w-md lg:max-w-3xl rounded-t-3xl sm:rounded-3xl p-5 sm:p-6 max-h-[90dvh] overflow-y-auto">
         <div className="flex items-center justify-between mb-5">
           <h2 style={{ color: T.textPaper, fontFamily: "'Plus Jakarta Sans', 'Inter', sans-serif" }} className="text-xl font-semibold">{title}</h2>
           <button onClick={onClose} aria-label="Fechar" className="p-2 -m-2"><X size={20} style={{ color: T.muted }} /></button>
         </div>
 
-        <LoanFields form={form} setForm={setForm} editando={editando} presets={presets} onSavePreset={onSavePreset} onRemovePreset={onRemovePreset} />
-
-        <SubmitButton valid={valid} busy={saving} label="Salvar" busyLabel="Salvando…" missing={faltando.join(", ")} onClick={handleSave} className="mt-2" />
+        <div className={computador ? "grid grid-cols-[minmax(0,1fr)_320px] gap-8 items-start" : ""}>
+          <div className="min-w-0">
+            <LoanFields form={form} setForm={setForm} editando={editando} presets={presets} onSavePreset={onSavePreset} onRemovePreset={onRemovePreset} destino={computador ? destino : null} />
+            {!computador && botaoSalvar}
+          </div>
+          {computador && (
+            <aside className="sticky top-0 min-w-0">
+              <div ref={setDestino} />
+              {botaoSalvar}
+            </aside>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -5791,7 +6002,7 @@ function ReportClientBlock({ client }) {
                 {l.calc.parcelado ? (
                   <ReportRow label={l.parcelasMensais ? `Parcelas mensais (${l.taxaJuros}% ao mês)` : `Parcelas (${rotuloDias(l.diasCobranca)})`} value={`${l.calc.pagas}/${l.calc.parcelas.length} pagas${l.calc.atrasadas.length ? ` · ${l.calc.atrasadas.length} atrasada${l.calc.atrasadas.length > 1 ? "s" : ""}` : ""}`} />
                 ) : l.calc.pagamentoDiario ? (
-                  <ReportRow label={`Pagamento diário (${fmt(l.calc.valorDiario)}/dia, juro fixo ${l.taxaJuros}%, ${rotuloDias(l.diasCobranca)})`} value={`dia ${Math.min(l.calc.diaAtual, l.calc.diasPrevistos)}/${l.calc.diasPrevistos} — juros ${fmt(l.calc.juros)}`} />
+                  <ReportRow label={l.calc.semanal ? `Pagamento semanal (${fmt(l.calc.valorDiario)}/semana, juro fixo ${l.taxaJuros}%, a cada 7 dias)` : `Pagamento diário (${fmt(l.calc.valorDiario)}/dia, juro fixo ${l.taxaJuros}%, ${rotuloDias(l.diasCobranca)})`} value={`${l.calc.semanal ? "semana" : "dia"} ${Math.min(l.calc.diaAtual, l.calc.diasPrevistos)}/${l.calc.diasPrevistos} — juros ${fmt(l.calc.juros)}`} />
                 ) : l.calc.diario ? (
                   <ReportRow label={`Juros diário (${l.calc.taxaDia ? `${l.calc.taxaDia}% ao dia × ${l.calc.diasTotal} dias` : `${l.taxaJuros}% em ${l.calc.diasTotal} dias`}, ${rotuloDias(l.diasCobranca)})`} value={`${l.calc.diasContados}/${l.calc.diasTotal} dias — ${fmt(l.calc.juros)}`} />
                 ) : (

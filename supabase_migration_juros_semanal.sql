@@ -1,0 +1,13 @@
+-- AGIOPAY — pagamento semanal.
+-- JÁ APLICADO no projeto em produção. Rode só num banco antigo que ainda não tem a coluna.
+-- Pode ser rodado de novo sem estragar nada.
+--
+-- O pagamento semanal é como o pagamento diário (valor_diario preenchido): o juro é um TOTAL em cima do valor
+-- emprestado e o total é dividido em parcelas iguais — mas a cobrança cai a cada 7 dias (7, 14, 21... dias depois
+-- do empréstimo) em vez de nos dias de cobrança. Ex.: R$ 1.000 + 30% = R$ 1.300 em 4 semanas = R$ 325 por semana.
+--   taxa_juros   = juro total em %
+--   prazo_dias   = quantidade de semanas
+--   valor_diario = parcela por semana
+--   juros_semanal = true  (é isso que diz ao app que a cadência é semanal)
+-- O que o cliente deixar de pagar numa semana soma na cobrança da semana seguinte.
+alter table emprestimos add column if not exists juros_semanal boolean not null default false;
