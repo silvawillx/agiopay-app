@@ -72,6 +72,7 @@ Se for uma instalação nova, essas travas já vêm incluídas no `supabase_sche
 1. `supabase_migration_parcelas.sql`
 2. `supabase_migration_estornos.sql`: cancelar baixa passa a **marcar** o pagamento como cancelado (com data, hora e motivo) em vez de apagar. Também tira do app a permissão de apagar pagamento.
 3. `supabase_migration_planos.sql`: planos por quantidade de clientes (Grátis até 10, Básico até 50, Profissional até 100, Ilimitado). O banco recusa cliente novo acima do limite do plano e, para quem tem mais clientes do que o plano permite, deixa só consultar, baixar os dados e apagar. Contas da lista `contas_liberadas` são ilimitadas. Os preços ficam em `server/planos.js` (e podem ser trocados com as variáveis `ASAAS_VALOR_BASICO`, `ASAAS_VALOR_PROFISSIONAL` e `ASAAS_VALOR_ILIMITADO` na Vercel); os limites ficam na função `limite_do_plano()` desse arquivo — mude os dois juntos.
+4. `supabase_migration_juros_semanal.sql`: cria a coluna do **juro semanal** (o juro soma % por semana, a cada 7 dias, por quantas semanas você escolher). Não mexe em nenhum empréstimo existente.
 
 O app mostra um aviso no topo dizendo qual arquivo ainda falta rodar.
 
