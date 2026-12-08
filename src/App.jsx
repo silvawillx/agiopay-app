@@ -266,7 +266,7 @@ function datasJurosDiario(dataEmprestimo, dias, pularFeriados, n) {
   return gerarDatasCobranca(ini, n, dias, pularFeriados).datas;
 }
 
-// datas em que o juro semanal soma: 7, 14, 21... dias depois do empréstimo (uma por semana fechada)
+// datas de cobrança do pagamento semanal: 7, 14, 21... dias depois do empréstimo (uma por semana)
 function datasJurosSemanal(dataEmprestimo, n) {
   if (!dataEmprestimo || !(n > 0)) return [];
   return Array.from({ length: n }, (_, i) => addDias(dataEmprestimo, 7 * (i + 1)));
@@ -283,8 +283,7 @@ function calcularEmprestimoJurosDiario(l) {
   // modelo novo: % por dia × quantidade de dias de cobrança (prazoDias); o juro total é o resultado.
   // modelo antigo (sem taxa por dia): o juro total é dividido igualmente em `prazoDias` dias.
   const nDias = l.prazoDias;
-  // semanal: o juro soma a cada 7 dias (uma parte por semana fechada); diário: a cada dia de cobrança
-  const datas = l.jurosSemanal ? datasJurosSemanal(l.dataEmprestimo, nDias) : datasJurosDiario(l.dataEmprestimo, l.diasCobranca, l.pularFeriados, nDias);
+  const datas = datasJurosDiario(l.dataEmprestimo, l.diasCobranca, l.pularFeriados, nDias);
   const n = datas.length || 1;
   const jurosTotal = totalC / 100;
   const jurosAte = (ate) => {
@@ -318,7 +317,6 @@ function calcularEmprestimoJurosDiario(l) {
 
   return {
     diario: true,
-    semanal: !!l.jurosSemanal,
     periodos: 1,
     prazoDias: l.prazoDias,
     juros,
@@ -353,7 +351,8 @@ function parcelaDiaria(valor, jurosTotalPct, vezes) {
 function calcularEmprestimoPagamentoDiario(l) {
   const hoje = hojeISO();
   const n = Math.max(1, l.prazoDias || 1);
-  const plano = datasJurosDiario(l.dataEmprestimo, l.diasCobranca, l.pularFeriados, n);
+  // semanal: uma cobrança a cada 7 dias; diário: nos dias de cobrança escolhidos
+  const plano = l.jurosSemanal ? datasJurosSemanal(l.dataEmprestimo, n) : datasJurosDiario(l.dataEmprestimo, l.diasCobranca, l.pularFeriados, n);
   const ultima = plano.length ? plano[plano.length - 1] : addDias(l.dataEmprestimo, n);
   const total = arred2(l.valor * (1 + (l.taxaJuros || 0) / 100));
   const vd = l.valorDiario || 0;
@@ -392,6 +391,7 @@ function calcularEmprestimoPagamentoDiario(l) {
 
   return {
     pagamentoDiario: true,
+    semanal: !!l.jurosSemanal,
     periodos: 1,
     prazoDias: n,
     juros: arred2(total - l.valor),
@@ -542,11 +542,11 @@ function validarEmprestimo(f, editando) {
     if (!(parseFloat(f.taxaJuros) >= 0)) falta.push("juros ao mês");
     if (!editando && !(n > 0 && n <= 120)) falta.push("quantidade de parcelas (1 a 120)");
   } else if (f.tipo === "semanal") {
-    const taxaSemana = parseFloat(f.taxaDia);
     const n = parseInt(f.qtdParcelas || "0", 10);
-    if (!(taxaSemana > 0)) falta.push("juros por semana");
+    const juros = parseFloat(f.taxaJuros);
+    if (!(juros >= 0)) falta.push("juros total");
+    else if (juros > 9999) falta.push("juros total menor (máx. 9.999%)");
     if (!(n > 0 && n <= 104)) falta.push("quantas semanas (1 a 104)");
-    else if (taxaSemana > 0 && jurosTotalDiario(taxaSemana, n) > 9999) falta.push("juro total menor (passa de 9.999%)");
   } else if (f.tipo === "diario") {
     const taxaDia = parseFloat(f.taxaDia);
     const n = parseInt(f.qtdParcelas || "0", 10);
@@ -1293,19 +1293,19 @@ function AppInner() {
       return true;
     }
     if (data.tipo === "semanal") {
-      // mesmo modelo do juro diário (juros_diario = true), mas o juro soma por semana:
-      // taxa_dia guarda o % por semana e prazo_dias a quantidade de semanas
+      // mesmo modelo do pagamento diário (valor_diario), mas a cobrança é a cada 7 dias:
+      // taxa_juros = juro total %, prazo_dias = quantidade de semanas, valor_diario = parcela por semana
       const n = parseInt(data.qtdParcelas, 10);
+      const { parcela } = parcelaDiaria(valor, parseFloat(data.taxaJuros), n);
       const { error: err } = await supabase.from("emprestimos").insert({
         user_id: user.id,
         cliente_id: clienteId,
         valor,
-        taxa_juros: jurosTotalDiario(parseFloat(data.taxaDia), n),
-        taxa_dia: parseFloat(data.taxaDia),
+        taxa_juros: parseFloat(data.taxaJuros),
         prazo_dias: n,
         data_emprestimo: data.dataEmprestimo,
         garantia: data.garantia || null,
-        juros_diario: true,
+        valor_diario: parcela,
         juros_semanal: true,
       });
       if (err) { flashError("salvar o empréstimo", err); return false; }
@@ -1418,9 +1418,10 @@ function AppInner() {
       update.dias_cobranca = data.diasCobranca;
       update.pular_feriados = data.pularFeriados;
     } else if (data.tipo === "semanal") {
-      update.taxa_juros = jurosTotalDiario(parseFloat(data.taxaDia), parseInt(data.qtdParcelas, 10));
-      update.taxa_dia = parseFloat(data.taxaDia);
-      update.prazo_dias = parseInt(data.qtdParcelas, 10);
+      const n = parseInt(data.qtdParcelas, 10);
+      update.taxa_juros = parseFloat(data.taxaJuros);
+      update.prazo_dias = n;
+      update.valor_diario = parcelaDiaria(parseFloat(data.valor), parseFloat(data.taxaJuros), n).parcela;
     } else if (data.tipo === "diario") {
       update.taxa_juros = jurosTotalDiario(parseFloat(data.taxaDia), parseInt(data.qtdParcelas, 10));
       update.taxa_dia = parseFloat(data.taxaDia);
@@ -1688,7 +1689,7 @@ function AppInner() {
           if (cd.ehDiaDeCobranca && (previsto > 0.01 || pagoHoje > 0)) {
             itens.push({
               key: l.id, cliente: c, loan: l, parcela: null,
-              rotulo: cd.diaAtual >= cd.diasPrevistos ? "último dia: quitar" : `diária ${cd.diaAtual}/${cd.diasPrevistos}`,
+              rotulo: cd.diaAtual >= cd.diasPrevistos ? (cd.semanal ? "última semana: quitar" : "último dia: quitar") : `${cd.semanal ? "semanal" : "diária"} ${cd.diaAtual}/${cd.diasPrevistos}`,
               previsto, recebido: pagoHoje,
             });
           } else if (cd.atrasado) {
@@ -2976,7 +2977,7 @@ function ClientDossie({ client, onBack, onEditClient, onDeleteClient, onAddLoan,
           editando
           initial={{
             ...novoEmprestimoForm(),
-            tipo: editingLoan.pagamentoDiario ? "pagdiario" : editingLoan.parcelasMensais ? "mensal" : editingLoan.parcelado ? "parcelado" : editingLoan.jurosDiario ? (editingLoan.jurosSemanal ? "semanal" : "diario") : "unico",
+            tipo: editingLoan.pagamentoDiario ? (editingLoan.jurosSemanal ? "semanal" : "pagdiario") : editingLoan.parcelasMensais ? "mensal" : editingLoan.parcelado ? "parcelado" : editingLoan.jurosDiario ? "diario" : "unico",
             taxaDia: editingLoan.pagamentoDiario ? "" : editingLoan.jurosDiario ? String(editingLoan.taxaDia > 0 ? editingLoan.taxaDia : Math.round((editingLoan.taxaJuros / (editingLoan.prazoDias || 1)) * 100) / 100) : "",
             qtdParcelas: String(editingLoan.prazoDias),
             valor: String(editingLoan.valor),
@@ -3029,9 +3030,9 @@ function LoanCard({ loan, expanded, onToggle, onPay, onEditPayment, onRemovePaym
   const subtitulo = calc.parcelado
     ? `${calc.pagas}/${calc.parcelas.length} parcelas pagas` + (calc.atrasado ? ` · ${calc.atrasadas.length} atrasada${calc.atrasadas.length > 1 ? "s" : ""}` : "")
     : calc.pagamentoDiario
-    ? `${fmt(calc.valorDiario)} por dia` + (calc.atrasado ? ` · ${calc.diasAtraso}d de atraso` : calc.diaAtual >= calc.diasPrevistos ? " · último dia" : ` · dia ${calc.diaAtual}/${calc.diasPrevistos}`)
+    ? `${fmt(calc.valorDiario)} por ${calc.semanal ? "semana" : "dia"}` + (calc.atrasado ? ` · ${calc.diasAtraso}d de atraso` : calc.diaAtual >= calc.diasPrevistos ? ` · ${calc.semanal ? "última semana" : "último dia"}` : ` · ${calc.semanal ? "semana" : "dia"} ${calc.diaAtual}/${calc.diasPrevistos}`)
     : calc.diario
-    ? (calc.semanal ? `${calc.taxaDia}% por semana × ${calc.diasTotal} semana${calc.diasTotal > 1 ? "s" : ""}` : calc.taxaDia ? `${calc.taxaDia}% ao dia × ${calc.diasTotal} dias` : `${loan.taxaJuros}% em ${calc.diasTotal} dias`) + (calc.atrasado ? ` · ${calc.diasAtraso}d de atraso` : calc.semanal ? ` · juro ${calc.diasContados}/${calc.diasTotal} semanas` : ` · juro ${calc.diasContados}/${calc.diasTotal} dias`)
+    ? (calc.taxaDia ? `${calc.taxaDia}% ao dia × ${calc.diasTotal} dias` : `${loan.taxaJuros}% em ${calc.diasTotal} dias`) + (calc.atrasado ? ` · ${calc.diasAtraso}d de atraso` : ` · juro ${calc.diasContados}/${calc.diasTotal} dias`)
     : `${loan.taxaJuros}% a.m.` + (calc.atrasado ? ` · ${calc.diasAtraso}d de atraso` : ` · ${calc.periodos} período${calc.periodos > 1 ? "s" : ""}`);
 
   // joga as parcelas atrasadas pra depois da última parcela, nos mesmos dias
@@ -3093,7 +3094,7 @@ function LoanCard({ loan, expanded, onToggle, onPay, onEditPayment, onRemovePaym
               </>
             ) : calc.pagamentoDiario ? (
               <>
-                <Row label={`Parcela por dia (${calc.diasPrevistos}×)`} value={fmt(calc.valorDiario)} />
+                <Row label={`Parcela por ${calc.semanal ? "semana" : "dia"} (${calc.diasPrevistos}×)`} value={fmt(calc.valorDiario)} />
                 {!positivo && (calc.cobrarHoje > 0.01 || calc.ehDiaDeCobranca) && (
                   <Row label={calc.diaAtual >= calc.diasPrevistos ? "Cobrar hoje (quitar tudo)" : "Cobrar hoje"} value={fmt(calc.cobrarHoje)} bold color={calc.atrasado ? T.red : undefined} />
                 )}
@@ -3105,7 +3106,7 @@ function LoanCard({ loan, expanded, onToggle, onPay, onEditPayment, onRemovePaym
               </>
             ) : calc.diario ? (
               <>
-                <Row label={calc.semanal ? `Juros até hoje (${fmt(calc.jurosDia)}/semana · ${calc.diasContados} de ${calc.diasTotal} semanas)` : `Juros até hoje (${fmt(calc.jurosDia)}/dia · ${calc.diasContados} de ${calc.diasTotal} dias)`} value={fmt(calc.juros)} />
+                <Row label={`Juros até hoje (${fmt(calc.jurosDia)}/dia · ${calc.diasContados} de ${calc.diasTotal} dias)`} value={fmt(calc.juros)} />
                 <Row label="Juros total combinado" value={fmt(calc.jurosTotal)} color={T.greenSoft} />
                 <Row label="Total devido hoje" value={fmt(calc.totalDevido)} bold />
               </>
@@ -3118,8 +3119,7 @@ function LoanCard({ loan, expanded, onToggle, onPay, onEditPayment, onRemovePaym
             <Row label="Já pago" value={fmt(calc.totalPago)} color={T.greenSoft} />
             <Row label="Saldo em aberto" value={positivo ? "Quitado" : fmt(calc.saldo)} color={positivo ? T.green : T.red} bold />
             {loan.parcelasMensais && <Row label="Juros" value={`${loan.taxaJuros}% ao mês`} />}
-            {calc.semanal && <Row label="Juro soma" value={`a cada 7 dias, por ${calc.diasTotal} semana${calc.diasTotal > 1 ? "s" : ""}`} />}
-            {((calc.diario && !calc.semanal) || calc.pagamentoDiario || (calc.parcelado && !loan.parcelasMensais)) && <Row label="Cobrança" value={rotuloDias(loan.diasCobranca) + (loan.pularFeriados ? ", sem feriados" : "")} />}
+            {(calc.diario || calc.pagamentoDiario || (calc.parcelado && !loan.parcelasMensais)) && <Row label="Cobrança" value={calc.semanal ? "a cada 7 dias" : rotuloDias(loan.diasCobranca) + (loan.pularFeriados ? ", sem feriados" : "")} />}
             {loan.garantia && <Row label="Garantia" value={loan.garantia} />}
           </div>
 
@@ -4139,7 +4139,7 @@ function SobrePublico({ onComecar, onPlanos }) {
   const recursos = [
     [Sun, "Hoje", "Veja de manhã quem você precisa cobrar hoje e quem já está atrasado."],
     [Users, "Clientes e empréstimos", "Telefone, garantia e observações. CPF e endereço são opcionais."],
-    [CalendarClock, "Vários jeitos de cobrar", "Pagamento único, juros por dia, parcelado mensal e pagamento diário com valor fixo."],
+    [CalendarClock, "Vários jeitos de cobrar", "Pagamento único, juros por dia, parcela por semana ou por mês e pagamento diário com valor fixo."],
     [CheckCheck, "Baixas e estornos", "Pagamento parcial vale: o que faltou continua na conta. Se errar, cancele a baixa e o motivo fica registrado."],
     [Wallet, "Caixa e Resumo", "Quanto entrou, quanto falta entrar e como sua carteira evolui mês a mês."],
     [WifiOff, "Funciona na rua", "Dê baixa mesmo sem internet. Quando o sinal voltar, o AGIOPAY envia tudo."],
@@ -5345,7 +5345,7 @@ function Secao({ titulo, children, primeira = false }) {
 const TIPOS_JUROS = [
   ["pagdiario", "Pagamento diário", "Parcela igual por dia", CalendarClock],
   ["diario", "Juros diário", "% ao dia, paga quando puder", TrendingUp],
-  ["semanal", "Juros semanal", "% por semana, paga quando puder", CalendarDays],
+  ["semanal", "Juros semanal", "Parcela igual por semana", CalendarDays],
   ["mensal", "Parcelado mensal", "Parcelas iguais por mês", Calendar],
   ["unico", "Pagamento único", "% por prazo, paga no fim", Wallet],
 ];
@@ -5463,29 +5463,28 @@ function LoanFields({ form, setForm, editando, presets = [], onSavePreset, onRem
 
   const prevSemanal = useMemo(() => {
     if (!semanal) return null;
-    const taxa = parseFloat(form.taxaDia);
-    const n = parseInt(form.qtdParcelas || "0", 10);
     const valor = parseFloat(form.valor);
+    const juros = form.taxaJuros === "" ? NaN : parseFloat(form.taxaJuros);
+    const n = parseInt(form.qtdParcelas || "0", 10);
     if (!(valor > 0)) return null;
     if (!form.dataEmprestimo) return { dica: "Informe a data do empréstimo." };
-    if (!(taxa > 0)) return { dica: "Informe o juro por semana (%) para ver o resumo." };
-    if (!(n > 0 && n <= 104)) return { dica: "Informe por quantas semanas o juro vai somar (1 a 104)." };
+    if (!(n > 0 && n <= 104)) return { dica: "Informe em quantas semanas (1 a 104) para ver o resumo." };
+    if (!(juros >= 0)) return { dica: "Informe o juro total (%)." };
+    if (juros > 9999) return { dica: "Use um juro total de até 9.999%." };
     const datas = datasJurosSemanal(form.dataEmprestimo, n);
-    const totalPct = jurosTotalDiario(taxa, n);
-    const jurosTotal = Math.round(valor * totalPct) / 100;
-    const jurosSemana = Math.round(valor * taxa) / 100;
-    const ultima = datas[datas.length - 1];
+    const { total, parcela, ultima } = parcelaDiaria(valor, juros, n);
+    const fim = datas[datas.length - 1];
     return {
       linhas: [
-        { label: `Juro por semana (${taxa}%)`, value: fmt(jurosSemana) },
-        { label: "Semanas que contam juro", value: `${n} semana${n > 1 ? "s" : ""}` },
-        { label: `Juro total (${totalPct}%)`, value: fmt(jurosTotal), color: T.greenSoft },
-        { label: "Total a receber no fim", value: fmt(valor + jurosTotal), bold: true },
-        { label: "Juro completo em", value: fmtData(ultima) },
+        { label: `Parcela por semana (${n}×)`, value: fmt(parcela), bold: true },
+        { label: `Juro total (${juros}%)`, value: fmt(total - valor), color: T.greenSoft },
+        { label: "Total a receber", value: fmt(total), bold: true },
+        { label: "Primeira semana", value: fmtData(datas[0]) },
+        { label: "Última semana", value: `${fmtData(fim)}${ultima !== parcela ? ` · ${fmt(ultima)}` : ""}` },
       ],
-      frase: `Empréstimo de ${fmt(valor)}. O juro é de ${taxa}% por semana (${fmt(jurosSemana)}), somando a cada 7 dias, por ${n} semana${n > 1 ? "s" : ""}, até ${fmtData(ultima)}. Juro total: ${fmt(jurosTotal)}. Total no fim: ${fmt(valor + jurosTotal)}. Se pagar antes, paga só o juro das semanas que passaram. Pode pagar quando e quanto puder.`,
+      frase: `Empréstimo de ${fmt(valor)} em ${n}× de ${fmt(parcela)} por semana, de ${fmtData(datas[0])} a ${fmtData(fim)}. Total a pagar: ${fmt(total)} (${fmt(total - valor)} de juros, ${juros}% sobre o valor). Se pagar menos numa semana, o que faltar soma na cobrança da semana seguinte.`,
     };
-  }, [semanal, form.taxaDia, form.qtdParcelas, form.valor, form.dataEmprestimo]);
+  }, [semanal, form.valor, form.taxaJuros, form.qtdParcelas, form.dataEmprestimo]);
 
   const { datas, geradas, puladas } = useMemo(() => (parcelado && !editando ? datasDoForm(form) : { datas: [], geradas: [], puladas: [] }), [form, parcelado, editando]);
 
@@ -5630,17 +5629,17 @@ function LoanFields({ form, setForm, editando, presets = [], onSavePreset, onRem
 
           <Secao titulo="Juros e prazo">
             <div className="grid grid-cols-2 gap-x-3">
-              <Field label="Juros % por semana">
-                <DecimalField value={form.taxaDia} onChange={set("taxaDia")} placeholder="5" />
+              <Field label="Juros total %">
+                <DecimalField value={form.taxaJuros} onChange={set("taxaJuros")} placeholder="30" />
               </Field>
-              <Field label="Por quantas semanas">
+              <Field label="Quantas semanas">
                 <IntegerField value={form.qtdParcelas} onChange={set("qtdParcelas")} placeholder="4" />
               </Field>
             </div>
           </Secao>
 
           <p style={{ color: T.muted }} className="text-xs mb-3">
-            O juro soma a % por semana sobre o valor emprestado, a cada 7 dias depois da data do empréstimo, pelo número de semanas que você escolher. Depois disso o juro para. O cliente paga quando e quanto puder, e quem paga antes deve só o juro das semanas que passaram.
+            O juro é um total em cima do valor emprestado (ex.: R$ 1.000 + 30% = R$ 1.300) e a parcela é sempre a mesma por semana: o total ÷ as semanas. A cobrança cai a cada 7 dias depois da data do empréstimo. O que o cliente deixar de pagar numa semana soma na cobrança da semana seguinte.
           </p>
 
           {resumo(prevSemanal)}
@@ -6003,9 +6002,9 @@ function ReportClientBlock({ client }) {
                 {l.calc.parcelado ? (
                   <ReportRow label={l.parcelasMensais ? `Parcelas mensais (${l.taxaJuros}% ao mês)` : `Parcelas (${rotuloDias(l.diasCobranca)})`} value={`${l.calc.pagas}/${l.calc.parcelas.length} pagas${l.calc.atrasadas.length ? ` · ${l.calc.atrasadas.length} atrasada${l.calc.atrasadas.length > 1 ? "s" : ""}` : ""}`} />
                 ) : l.calc.pagamentoDiario ? (
-                  <ReportRow label={`Pagamento diário (${fmt(l.calc.valorDiario)}/dia, juro fixo ${l.taxaJuros}%, ${rotuloDias(l.diasCobranca)})`} value={`dia ${Math.min(l.calc.diaAtual, l.calc.diasPrevistos)}/${l.calc.diasPrevistos} — juros ${fmt(l.calc.juros)}`} />
+                  <ReportRow label={l.calc.semanal ? `Pagamento semanal (${fmt(l.calc.valorDiario)}/semana, juro fixo ${l.taxaJuros}%, a cada 7 dias)` : `Pagamento diário (${fmt(l.calc.valorDiario)}/dia, juro fixo ${l.taxaJuros}%, ${rotuloDias(l.diasCobranca)})`} value={`${l.calc.semanal ? "semana" : "dia"} ${Math.min(l.calc.diaAtual, l.calc.diasPrevistos)}/${l.calc.diasPrevistos} — juros ${fmt(l.calc.juros)}`} />
                 ) : l.calc.diario ? (
-                  <ReportRow label={l.calc.semanal ? `Juros semanal (${l.calc.taxaDia}% por semana × ${l.calc.diasTotal} semana${l.calc.diasTotal > 1 ? "s" : ""})` : `Juros diário (${l.calc.taxaDia ? `${l.calc.taxaDia}% ao dia × ${l.calc.diasTotal} dias` : `${l.taxaJuros}% em ${l.calc.diasTotal} dias`}, ${rotuloDias(l.diasCobranca)})`} value={`${l.calc.diasContados}/${l.calc.diasTotal} ${l.calc.semanal ? "semanas" : "dias"} — ${fmt(l.calc.juros)}`} />
+                  <ReportRow label={`Juros diário (${l.calc.taxaDia ? `${l.calc.taxaDia}% ao dia × ${l.calc.diasTotal} dias` : `${l.taxaJuros}% em ${l.calc.diasTotal} dias`}, ${rotuloDias(l.diasCobranca)})`} value={`${l.calc.diasContados}/${l.calc.diasTotal} dias — ${fmt(l.calc.juros)}`} />
                 ) : (
                   <ReportRow label={`Juros (${l.taxaJuros}% a cada ${l.calc.prazoDias}d)`} value={`${l.calc.periodos} período${l.calc.periodos > 1 ? "s" : ""} — ${fmt(l.calc.juros)}`} />
                 )}
