@@ -4288,8 +4288,22 @@ function AuthScreen({ permitirEsqueci = false, permitirCadastro = false, embutid
     return "";
   });
   const [busy, setBusy] = useState(false);
+  const [pendente, setPendente] = useState(""); // email que está esperando confirmação
+  const [esperaBruta, setEspera] = useState(0); // segundos até poder pedir outro email (o Supabase só deixa 1 por minuto por endereço)
+  const [esperaDe, setEsperaDe] = useState(""); // a espera vale só para este email
+
+  useEffect(() => {
+    if (esperaBruta <= 0) return undefined;
+    const t = setTimeout(() => setEspera((x) => x - 1), 1000);
+    return () => clearTimeout(t);
+  }, [esperaBruta]);
+  const iniciarEspera = (seg, de) => { setEsperaDe(de); setEspera(seg); };
 
   const emailValido = /\S+@\S+\.\S+/.test(email);
+  const emailNorm = email.trim().toLowerCase();
+  const espera = esperaDe === emailNorm ? esperaBruta : 0;
+  const bloqueado = mode === "cadastro" && espera > 0 && pendente === emailNorm; // acabou de mandar o email: não deixa criar de novo
+  const mostrarReenviar = !!pendente && pendente === emailNorm && mode !== "esqueci";
 
   const faltando = [];
   if (mode === "login" || mode === "cadastro") {
@@ -4302,31 +4316,76 @@ function AuthScreen({ permitirEsqueci = false, permitirCadastro = false, embutid
   }
   const valid = faltando.length === 0;
 
+  // o Supabase só manda 1 email por minuto para o mesmo endereço: em vez de "muitas tentativas", explica o que houve
+  const trataLimite = (error, assunto) => {
+    const m = (error?.message || "").toLowerCase();
+    const limite = error?.code === "over_email_send_rate_limit" || error?.status === 429 || m.includes("security purposes");
+    if (!limite) return false;
+    const seg = parseInt((m.match(/after (\d+) second/) || [])[1], 10);
+    if (assunto === "senha") {
+      setInfo("Já enviamos o link para o seu email há poucos instantes. Confira a caixa de entrada e o spam. Se não chegar, dá para pedir outro daqui a pouco.");
+    } else {
+      setPendente(emailNorm);
+      setInfo("O email de confirmação já foi enviado para você há poucos instantes. Abra a caixa de entrada e olhe também o spam (pode levar 1 ou 2 minutos). Não precisa criar a conta de novo. Se não chegar, dá para pedir outro daqui a pouco.");
+    }
+    iniciarEspera(Number.isFinite(seg) && seg > 0 ? seg + 1 : 60, emailNorm);
+    return true;
+  };
+
   const submit = async () => {
-    if (!valid || busy) return;
+    if (!valid || busy || bloqueado) return;
     setBusy(true);
     setErr("");
     setInfo("");
     try {
       if (mode === "login") {
-        const { error } = await supabase.auth.signInWithPassword({ email: email.trim().toLowerCase(), password: senha });
-        if (error) setErr(traduzErro(error.message));
+        const { error } = await supabase.auth.signInWithPassword({ email: emailNorm, password: senha });
+        if (error) {
+          setErr(traduzErro(error.message));
+          if ((error.message || "").toLowerCase().includes("email not confirmed")) setPendente(emailNorm);
+        }
       } else if (mode === "cadastro") {
         const { data, error } = await supabase.auth.signUp({
-          email: email.trim().toLowerCase(),
+          email: emailNorm,
           password: senha,
           options: { data: { nome: nome.trim() }, emailRedirectTo: window.location.origin },
         });
-        if (error) setErr(traduzErro(error.message));
-        else if (!data?.session) setInfo("Conta criada! Enviamos um link de confirmação para o seu email. Confirme e depois entre aqui. Confira também o spam.");
+        if (error) { if (!trataLimite(error, "conta")) setErr(traduzErro(error.message)); }
+        else if (Array.isArray(data?.user?.identities) && data.user.identities.length === 0) {
+          // email que já tem conta: o Supabase responde "sucesso" sem mandar nada (para não revelar quem tem conta)
+          setErr("Esse email já tem uma conta. Volte para o login e entre com a sua senha (ou use \"Esqueci minha senha\").");
+        } else if (!data?.session) {
+          setPendente(emailNorm);
+          iniciarEspera(60, emailNorm);
+          setInfo(`Conta criada! Enviamos um link de confirmação para ${emailNorm}. Abra o email e toque no link; olhe também o spam e a aba Promoções. Só depois disso dá para entrar. Não precisa criar a conta de novo.`);
+        }
       } else if (mode === "esqueci") {
-        const { error } = await supabase.auth.resetPasswordForEmail(email.trim().toLowerCase(), {
+        const { error } = await supabase.auth.resetPasswordForEmail(emailNorm, {
           redirectTo: window.location.origin + window.location.pathname,
         });
-        if (error) setErr(traduzErro(error.message));
+        if (error) { if (!trataLimite(error, "senha")) setErr(traduzErro(error.message)); }
         else setInfo("Se esse email tiver uma conta, enviamos um link pra redefinir a senha. Confira a caixa de entrada (e o spam).");
       }
-    } catch (e) {
+    } catch {
+      setErr("Não deu para conectar agora. Tente de novo.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const reenviar = async () => {
+    if (busy || espera > 0 || !emailValido) return;
+    setBusy(true);
+    setErr("");
+    setInfo("");
+    try {
+      const { error } = await supabase.auth.resend({ type: "signup", email: emailNorm, options: { emailRedirectTo: window.location.origin } });
+      if (error) { if (!trataLimite(error, "conta")) setErr(traduzErro(error.message)); }
+      else {
+        iniciarEspera(60, emailNorm);
+        setInfo("Enviamos outro email de confirmação. Confira a caixa de entrada e o spam (pode levar 1 ou 2 minutos).");
+      }
+    } catch {
       setErr("Não deu para conectar agora. Tente de novo.");
     } finally {
       setBusy(false);
@@ -4399,9 +4458,25 @@ function AuthScreen({ permitirEsqueci = false, permitirCadastro = false, embutid
         )}
 
         {mode === "login" && permitirEsqueci && (
-          <button onClick={() => { setMode("esqueci"); setErr(""); setInfo(""); }} className="text-xs mb-4 -mt-2 block" style={{ color: T.goldSoft }}>
-            Esqueci minha senha
-          </button>
+          <div className="flex flex-wrap gap-x-4 gap-y-1 mb-4 -mt-2">
+            <button onClick={() => { setMode("esqueci"); setErr(""); setInfo(""); }} className="text-xs py-1" style={{ color: T.goldSoft }}>
+              Esqueci minha senha
+            </button>
+            {permitirCadastro && (
+              <button
+                onClick={() => {
+                  setInfo("");
+                  if (!emailValido) { setErr("Digite o seu email no campo acima e toque aqui de novo."); return; }
+                  setErr("");
+                  setPendente(emailNorm);
+                }}
+                className="text-xs py-1"
+                style={{ color: T.goldSoft }}
+              >
+                Não recebeu o email de confirmação?
+              </button>
+            )}
+          </div>
         )}
 
         {mode === "cadastro" && (
@@ -4415,13 +4490,25 @@ function AuthScreen({ permitirEsqueci = false, permitirCadastro = false, embutid
           </label>
         )}
 
-        {err && <p style={{ color: T.red }} className="text-xs mb-3 text-center">{err}</p>}
-        {info && <p style={{ color: T.green }} className="text-xs mb-3 text-center">{info}</p>}
+        {err && <p style={{ color: T.red }} className="text-xs mb-3 text-center" role="alert">{err}</p>}
+        {info && <p style={{ color: T.green }} className="text-[13px] leading-snug mb-3 text-center" role="status">{info}</p>}
+
+        {mostrarReenviar && (
+          <button
+            type="button"
+            onClick={reenviar}
+            disabled={busy || espera > 0 || !emailValido}
+            className="w-full rounded-full py-2.5 mb-3 text-sm font-medium border disabled:opacity-60 disabled:cursor-not-allowed"
+            style={{ borderColor: T.line, color: T.textPaper }}
+          >
+            {espera > 0 ? `Reenviar email de confirmação (${espera}s)` : "Reenviar email de confirmação"}
+          </button>
+        )}
 
         <SubmitButton
-          valid={valid}
+          valid={valid && !bloqueado}
           busy={busy}
-          label={mode === "login" ? "Entrar" : mode === "cadastro" ? "Criar conta" : "Enviar link de redefinição"}
+          label={bloqueado ? `Email enviado. Confira sua caixa (${espera}s)` : mode === "login" ? "Entrar" : mode === "cadastro" ? "Criar conta" : "Enviar link de redefinição"}
           busyLabel="Aguarda…"
           missing={faltando.join(", ")}
           onClick={submit}
@@ -4770,7 +4857,7 @@ function traduzErro(msg) {
   if (m.includes("email not confirmed")) return "Confirme seu email antes de entrar (verifique a caixa de entrada).";
   if (m.includes("same password")) return "A nova senha precisa ser diferente da atual.";
   if (m.includes("signups not allowed") || m.includes("signup is disabled")) return "O cadastro de contas novas está desativado no momento. Fale com o suporte do AGIOPAY.";
-  if (m.includes("rate limit") || m.includes("too many requests") || m.includes("security purposes")) return "Muitas tentativas seguidas. Aguarde alguns minutos e tente de novo.";
+  if (m.includes("rate limit") || m.includes("too many requests") || m.includes("security purposes")) return "Muitas tentativas seguidas. Espere cerca de 1 minuto e tente de novo.";
   if (m.includes("unable to validate email") || (m.includes("email address") && m.includes("invalid"))) return "Esse email não parece válido. Confira e tente de novo.";
   if (m.includes("weak password") || m.includes("password is known to be weak") || m.includes("pwned")) return "Essa senha é fraca ou já apareceu em vazamentos. Escolha outra.";
   return msg || "Algo deu errado. Tente de novo.";
