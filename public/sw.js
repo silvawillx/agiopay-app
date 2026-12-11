@@ -74,3 +74,32 @@ self.addEventListener("fetch", (event) => {
     })
   );
 });
+
+// ---- avisos (push): o servidor manda "cobranças de hoje / atrasadas" e aqui vira notificação ----
+// O aviso nunca traz nome de cliente (aparece na tela bloqueada).
+self.addEventListener("push", (event) => {
+  let d = {};
+  try { d = event.data ? event.data.json() : {}; } catch { d = { body: event.data ? event.data.text() : "" }; }
+  event.waitUntil(
+    self.registration.showNotification(d.title || "AGIOPAY", {
+      body: d.body || "",
+      icon: "/icons/icon-192.png",
+      tag: d.tag || "agiopay",
+      data: { url: d.url || "/" },
+    })
+  );
+});
+
+// tocar no aviso: volta para o app que já está aberto, ou abre ele
+self.addEventListener("notificationclick", (event) => {
+  event.notification.close();
+  const alvo = new URL((event.notification.data && event.notification.data.url) || "/", self.location.origin).href;
+  event.waitUntil(
+    self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((lista) => {
+      for (const c of lista) {
+        if (new URL(c.url).origin === self.location.origin && "focus" in c) return c.focus();
+      }
+      return self.clients.openWindow(alvo);
+    })
+  );
+});

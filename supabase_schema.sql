@@ -102,3 +102,6 @@ create index idx_pagamentos_estornado_por on pagamentos(estornado_por);
 create index idx_pagamentos_parcela on pagamentos(parcela_id);
 create index idx_pagamentos_registrado_por on pagamentos(registrado_por);
 create index idx_pagamentos_user on pagamentos(user_id);
+
+-- Avisos no celular/PC (push): tabelas push_subscriptions e config_servidor + função registrar_aviso.
+-- Ficam em supabase_migration_avisos.sql (rode também num projeto novo).
