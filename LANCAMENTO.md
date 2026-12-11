@@ -16,6 +16,7 @@ Marque cada item quando terminar.
 | `ASAAS_AMBIENTE` | `production` | não |
 | `ASAAS_WEBHOOK_TOKEN` | frase longa inventada por você | **sim** |
 | `SITE_URL` | endereço oficial do site, com `https://` | não |
+| `CRON_SECRET` | frase longa inventada por você; só a rotina diária dos avisos de cobrança (`/api/enviar-avisos`, 8h) a usa. Sem ela, os avisos não saem | **sim** |
 | `ASAAS_VALOR_BASICO/_PROFISSIONAL/_ILIMITADO` | (opcional) trocar preços | não |
 
 Apague as que não são mais usadas: `ADMIN_EMAILS` e `ASAAS_VALOR_MENSAL`.
