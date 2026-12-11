@@ -4458,9 +4458,25 @@ function AuthScreen({ permitirEsqueci = false, permitirCadastro = false, embutid
         )}
 
         {mode === "login" && permitirEsqueci && (
-          <button onClick={() => { setMode("esqueci"); setErr(""); setInfo(""); }} className="text-xs mb-4 -mt-2 block" style={{ color: T.goldSoft }}>
-            Esqueci minha senha
-          </button>
+          <div className="flex flex-wrap gap-x-4 gap-y-1 mb-4 -mt-2">
+            <button onClick={() => { setMode("esqueci"); setErr(""); setInfo(""); }} className="text-xs py-1" style={{ color: T.goldSoft }}>
+              Esqueci minha senha
+            </button>
+            {permitirCadastro && (
+              <button
+                onClick={() => {
+                  setInfo("");
+                  if (!emailValido) { setErr("Digite o seu email no campo acima e toque aqui de novo."); return; }
+                  setErr("");
+                  setPendente(emailNorm);
+                }}
+                className="text-xs py-1"
+                style={{ color: T.goldSoft }}
+              >
+                Não recebeu o email de confirmação?
+              </button>
+            )}
+          </div>
         )}
 
         {mode === "cadastro" && (
